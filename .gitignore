@@ -1,1 +1,23 @@
-Secure_File_Sharing_Portal_HLD_LLD.docx
+# Java / Maven / Gradle
+target/
+.gradle/
+build/
+*.class
+*.jar
+*.war
+*.log
+
+# Node / Next.js / React
+node_modules/
+.next/
+out/
+dist/
+.env*.local
+
+# OS & IDE
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+/docs/Secure_File_Sharing_Portal_HLD_LLD.docx
