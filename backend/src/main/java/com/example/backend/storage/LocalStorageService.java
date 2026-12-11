@@ -2,6 +2,7 @@ package com.example.backend.storage;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -41,5 +42,11 @@ public class LocalStorageService {
             throw new IllegalArgumentException("Invalid storage key path");
         }
         return resolved;
+    }
+
+    public OutputStream openOutputStream(String storageKey) throws IOException {
+        Path target = resolveSafePath(storageKey);
+        Files.createDirectories(target.getParent());
+        return Files.newOutputStream(target);
     }
 }

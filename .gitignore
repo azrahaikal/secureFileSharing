@@ -21,3 +21,6 @@ dist/
 *.swp
 
 /docs/Secure_File_Sharing_Portal_HLD_LLD.docx
+
+# Local untracked Spring Boot secrets
+backend/src/main/resources/application-local-secrets.properties
