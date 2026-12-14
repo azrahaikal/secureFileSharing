@@ -30,3 +30,20 @@ export async function apiFetch<T>(
 
   return response.json() as Promise<T>;
 }
+
+export function getApiBaseUrl(): string {
+  if (process.env.NEXT_PUBLIC_API_BASE_URL) {
+    return process.env.NEXT_PUBLIC_API_BASE_URL.replace(/\/+$/, "");
+  }
+  if (typeof window !== "undefined") {
+    return `http://${window.location.hostname}:8080/api/v1`;
+  }
+  return "http://localhost:8080/api/v1";
+}
+
+export function createCorrelationId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+}
