@@ -1,15 +1,30 @@
 "use client";
 
-import { ChangeEvent, FormEvent, useCallback, useEffect, useState } from "react";
+import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { createCorrelationId, getApiBaseUrl } from "../services/api";
 
 type ActiveTab = "owned" | "shared";
+type DocumentClassification = "GENERAL" | "CONFIDENTIAL";
+
+interface ProjectItem {
+  id: string;
+  name: string;
+  status?: string;
+  organizationName?: string;
+  documentCount?: number;
+}
 
 interface DocumentItem {
   id: string;
+  projectId?: string;
+  projectName?: string;
+  relativePath?: string;
+  title?: string;
   name?: string;
   fileName?: string;
+  classification?: string;
+  status?: string;
   size?: number;
   contentType?: string;
   createdAt?: string;
@@ -24,7 +39,25 @@ interface CurrentUser {
   userId: string;
   username: string;
   email: string;
+  organizationId?: string;
 }
+
+const CLASSIFICATION_POLICY: Record<
+  DocumentClassification,
+  { label: string; requiredApprovals: number; description: string }
+> = {
+  GENERAL: {
+    label: "GENERAL (1 approval)",
+    requiredApprovals: 1,
+    description: "Requires 1 approval before sharing/publishing.",
+  },
+  CONFIDENTIAL: {
+    label: "CONFIDENTIAL (2 approvals)",
+    requiredApprovals: 2,
+    description:
+      "Requires 2 approvals (distinct approvers, separation of duties) before sharing/publishing.",
+  },
+};
 
 function formatBytes(bytes?: number): string {
   if (typeof bytes !== "number" || Number.isNaN(bytes) || bytes < 0) {
@@ -41,12 +74,22 @@ export default function HomePage() {
   const router = useRouter();
 
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
+  const [projects, setProjects] = useState<ProjectItem[]>([]);
+  const [selectedProjectId, setSelectedProjectId] = useState<string>("");
+
+  const [showNewProjectModal, setShowNewProjectModal] = useState(false);
+  const [newProjectName, setNewProjectName] = useState("");
+  const [creatingProject, setCreatingProject] = useState(false);
+
   const [activeTab, setActiveTab] = useState<ActiveTab>("owned");
   const [ownedDocuments, setOwnedDocuments] = useState<DocumentItem[]>([]);
   const [sharedDocuments, setSharedDocuments] = useState<DocumentItem[]>([]);
 
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [uploadProjectId, setUploadProjectId] = useState<string>("");
+  const [classification, setClassification] = useState<DocumentClassification>("GENERAL");
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [uploading, setUploading] = useState(false);
+
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -73,19 +116,42 @@ export default function HomePage() {
           userId: String(meData.userId ?? ""),
           username: String(meData.username || meData.email || "User"),
           email: String(meData.email ?? ""),
+          organizationId: meData.organizationId ? String(meData.organizationId) : undefined,
         });
       }
 
-      const docsResponse = await fetch(`${getApiBaseUrl()}/documents`, {
-        headers: {
-          "X-Correlation-ID": createCorrelationId(),
-        },
-        credentials: "include",
-      });
+      const [projectsResponse, docsResponse] = await Promise.all([
+        fetch(`${getApiBaseUrl()}/projects`, {
+          headers: {
+            "X-Correlation-ID": createCorrelationId(),
+          },
+          credentials: "include",
+        }).catch(() => null),
+        fetch(`${getApiBaseUrl()}/documents`, {
+          headers: {
+            "X-Correlation-ID": createCorrelationId(),
+          },
+          credentials: "include",
+        }),
+      ]);
 
-      if (docsResponse.status === 401) {
+      if (docsResponse.status === 401 || projectsResponse?.status === 401) {
         router.replace("/login");
         return;
+      }
+
+      if (projectsResponse && projectsResponse.ok) {
+        const projPayload = await projectsResponse.json();
+        const loadedProjects: ProjectItem[] = Array.isArray(projPayload)
+          ? projPayload
+          : Array.isArray(projPayload?.projects)
+            ? projPayload.projects
+            : [];
+        setProjects(loadedProjects);
+        if (loadedProjects.length > 0) {
+          setUploadProjectId((prev) => prev || loadedProjects[0].id);
+          setSelectedProjectId((prev) => prev || loadedProjects[0].id);
+        }
       }
 
       if (!docsResponse.ok) {
@@ -130,6 +196,7 @@ export default function HomePage() {
   async function handleLogout() {
     setAuthorized(false);
     setCurrentUser(null);
+    setProjects([]);
     setOwnedDocuments([]);
     setSharedDocuments([]);
     try {
@@ -145,34 +212,29 @@ export default function HomePage() {
     }
   }
 
-  function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0] ?? null;
-    setSelectedFile(file);
-    setStatusMessage(null);
-  }
-
-  async function handleUpload(event: FormEvent<HTMLFormElement>) {
+  async function handleCreateProject(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!selectedFile) {
-      setError("Please select a file to upload.");
+    const trimmedName = newProjectName.trim();
+    if (!trimmedName) {
+      setError("Project name is required.");
       return;
     }
 
-    setUploading(true);
+    setCreatingProject(true);
     setError(null);
     setStatusMessage(null);
 
     try {
-      const formData = new FormData();
-      formData.append("file", selectedFile);
-
-      const response = await fetch(`${getApiBaseUrl()}/documents`, {
+      const response = await fetch(`${getApiBaseUrl()}/projects`, {
         method: "POST",
         headers: {
+          "Content-Type": "application/json",
           "X-Correlation-ID": createCorrelationId(),
         },
         credentials: "include",
-        body: formData,
+        body: JSON.stringify({
+          name: trimmedName,
+        }),
       });
 
       if (response.status === 401) {
@@ -182,15 +244,106 @@ export default function HomePage() {
 
       if (!response.ok) {
         const errData = await response.json().catch(() => ({}));
-        throw new Error(errData.message || `Upload failed (${response.status})`);
+        throw new Error(
+          errData.message ||
+            `Could not create project (${response.status}). Ensure /api/v1/projects is enabled.`
+        );
       }
 
-      setSelectedFile(null);
-      setStatusMessage("File uploaded to your workspace.");
+      const created: ProjectItem = await response.json();
+      setProjects((prev) => [created, ...prev]);
+      setSelectedProjectId(created.id);
+      setUploadProjectId(created.id);
+      setNewProjectName("");
+      setShowNewProjectModal(false);
+      setStatusMessage(`Project "${created.name}" created.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not create project.");
+    } finally {
+      setCreatingProject(false);
+    }
+  }
+
+  function handleSelectionChange(event: ChangeEvent<HTMLInputElement>) {
+    const files = event.target.files ? Array.from(event.target.files) : [];
+    setSelectedFiles(files);
+    setStatusMessage(null);
+  }
+
+  async function handleUpload(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+
+    const targetProjectId = uploadProjectId || selectedProjectId;
+    if (!targetProjectId) {
+      setError("A project must be selected before uploading any file or folder.");
+      return;
+    }
+
+    if (selectedFiles.length === 0) {
+      setError("Please select a file or folder to upload.");
+      return;
+    }
+
+    setUploading(true);
+    setError(null);
+    setStatusMessage(null);
+
+    try {
+      let uploadedCount = 0;
+
+      for (const file of selectedFiles) {
+        const relativePath =
+          file.webkitRelativePath && file.webkitRelativePath.trim().length > 0
+            ? file.webkitRelativePath
+            : file.name;
+
+        const formData = new FormData();
+        formData.append("file", file);
+        formData.append("projectId", targetProjectId);
+        formData.append("relativePath", relativePath);
+        formData.append("classification", classification);
+        formData.append(
+          "requiredApprovals",
+          String(CLASSIFICATION_POLICY[classification].requiredApprovals)
+        );
+
+        const response = await fetch(`${getApiBaseUrl()}/documents`, {
+          method: "POST",
+          headers: {
+            "X-Correlation-ID": createCorrelationId(),
+          },
+          credentials: "include",
+          body: formData,
+        });
+
+        if (response.status === 401) {
+          router.replace("/login");
+          return;
+        }
+
+        if (!response.ok) {
+          const errData = await response.json().catch(() => ({}));
+          throw new Error(
+            errData.message || `Failed to upload "${relativePath}" (${response.status})`
+          );
+        }
+
+        uploadedCount += 1;
+      }
+
+      const targetProjectName =
+        projects.find((p) => p.id === targetProjectId)?.name || "selected project";
+
+      setSelectedFiles([]);
+      setStatusMessage(
+        `Uploaded ${uploadedCount} item${uploadedCount > 1 ? "s" : ""} into project "${targetProjectName}" as ${classification} (${
+          CLASSIFICATION_POLICY[classification].requiredApprovals
+        } approval${CLASSIFICATION_POLICY[classification].requiredApprovals > 1 ? "s" : ""} required before sharing).`
+      );
       setActiveTab("owned");
       await loadWorkspace();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not upload file.");
+      setError(err instanceof Error ? err.message : "Could not complete upload.");
     } finally {
       setUploading(false);
     }
@@ -216,7 +369,7 @@ export default function HomePage() {
       }
 
       const blob = await response.blob();
-      const fileName = doc.fileName || doc.name || `document-${doc.id}`;
+      const fileName = doc.fileName || doc.name || doc.title || `document-${doc.id}`;
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
@@ -230,6 +383,16 @@ export default function HomePage() {
     }
   }
 
+  const filteredOwned = useMemo(() => {
+    if (!selectedProjectId) return [];
+    return ownedDocuments.filter((d) => d.projectId === selectedProjectId);
+  }, [ownedDocuments, selectedProjectId]);
+
+  const filteredShared = useMemo(() => {
+    if (!selectedProjectId) return [];
+    return sharedDocuments.filter((d) => d.projectId === selectedProjectId);
+  }, [sharedDocuments, selectedProjectId]);
+
   if (loading || !authorized) {
     return (
       <main className="flex min-h-screen items-center justify-center bg-gray-50 px-4">
@@ -238,18 +401,22 @@ export default function HomePage() {
     );
   }
 
-  const visibleDocuments = activeTab === "owned" ? ownedDocuments : sharedDocuments;
+  const visibleDocuments = activeTab === "owned" ? filteredOwned : filteredShared;
+  const activeProject = projects.find((p) => p.id === selectedProjectId);
+  const uploadTargetProject = projects.find((p) => p.id === (uploadProjectId || selectedProjectId));
+  const activePolicy = CLASSIFICATION_POLICY[classification];
+  const hasProjects = projects.length > 0;
 
   return (
     <div className="min-h-screen bg-gray-50 text-gray-900">
       <header className="border-b border-gray-200 bg-white">
-        <div className="mx-auto flex max-w-6xl items-center justify-between px-6 py-4">
+        <div className="mx-auto flex max-w-7xl items-center justify-between px-6 py-4">
           <div>
             <h1 className="text-lg font-semibold text-gray-900">
               Secure File Sharing Portal
             </h1>
             <p className="text-xs text-gray-500">
-              Session-protected workspace with permission-scoped document access
+              Project-scoped workspaces and permission-driven document exchange
             </p>
           </div>
 
@@ -274,164 +441,389 @@ export default function HomePage() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-6xl space-y-6 px-6 py-8">
-        <section className="rounded-xl border border-gray-200 bg-white p-6 shadow-sm">
-          <h2 className="text-base font-semibold text-gray-900">Upload a Document</h2>
-          <p className="mt-1 text-sm text-gray-600">
-            Files you upload appear under <span className="font-medium">My Uploaded Files</span> and remain private until explicitly shared or permitted.
-          </p>
-
-          <form onSubmit={handleUpload} className="mt-4 flex flex-wrap items-center gap-3">
-            <input
-              type="file"
-              onChange={handleFileChange}
-              className="block text-sm text-gray-700 file:mr-4 file:rounded-lg file:border-0 file:bg-blue-50 file:px-4 file:py-2 file:text-sm file:font-medium file:text-blue-700 hover:file:bg-blue-100"
-            />
-            <button
-              type="submit"
-              disabled={uploading || !selectedFile}
-              className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-            >
-              {uploading ? "Uploading..." : "Upload"}
-            </button>
-          </form>
-
-          {statusMessage && (
-            <p role="status" className="mt-3 text-sm text-green-700">
-              {statusMessage}
-            </p>
-          )}
-          {error && (
-            <p role="alert" className="mt-3 text-sm text-red-600">
-              {error}
-            </p>
-          )}
-        </section>
-
-        <section className="rounded-xl border border-gray-200 bg-white shadow-sm">
-          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-gray-200 px-6 pt-4">
-            <div role="tablist" aria-label="Document views" className="flex gap-6">
+      <div className="mx-auto grid max-w-7xl grid-cols-1 gap-6 px-6 py-8 lg:grid-cols-12">
+        {/* Left Sidebar: Projects */}
+        <aside className="space-y-4 lg:col-span-3">
+          <div className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-gray-500">
+                Projects
+              </h2>
               <button
                 type="button"
-                role="tab"
-                aria-selected={activeTab === "owned"}
-                onClick={() => setActiveTab("owned")}
-                className={`border-b-2 pb-3 text-sm font-medium transition-colors ${
-                  activeTab === "owned"
-                    ? "border-blue-600 text-blue-600"
-                    : "border-transparent text-gray-500 hover:text-gray-800"
-                }`}
+                onClick={() => {
+                  setError(null);
+                  setShowNewProjectModal(true);
+                }}
+                className="rounded-md bg-blue-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-700"
               >
-                My Uploaded Files ({ownedDocuments.length})
-              </button>
-
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "shared"}
-                onClick={() => setActiveTab("shared")}
-                className={`border-b-2 pb-3 text-sm font-medium transition-colors ${
-                  activeTab === "shared"
-                    ? "border-blue-600 text-blue-600"
-                    : "border-transparent text-gray-500 hover:text-gray-800"
-                }`}
-              >
-                Shared With Me ({sharedDocuments.length})
+                + New Project
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={() => void loadWorkspace()}
-              className="mb-2 rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50"
-            >
-              Refresh
-            </button>
-          </div>
+            <nav aria-label="Projects" className="mt-3 space-y-1">
+              {projects.map((project) => (
+                <button
+                  key={project.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedProjectId(project.id);
+                    setUploadProjectId(project.id);
+                  }}
+                  className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors ${
+                    selectedProjectId === project.id
+                      ? "bg-blue-50 text-blue-700"
+                      : "text-gray-700 hover:bg-gray-100"
+                  }`}
+                >
+                  <span className="truncate">{project.name}</span>
+                  {project.status && (
+                    <span className="ml-2 shrink-0 text-[10px] uppercase text-gray-400">
+                      {project.status}
+                    </span>
+                  )}
+                </button>
+              ))}
 
-          <div className="p-6">
-            {visibleDocuments.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-gray-300 bg-gray-50 p-8 text-center">
-                <p className="text-sm font-medium text-gray-800">
-                  {activeTab === "owned"
-                    ? "You haven't uploaded any files yet."
-                    : "No shared files available yet."}
+              {!hasProjects && (
+                <p className="px-3 pt-2 text-xs text-gray-500">
+                  No projects yet. Create a project first—uploads are only allowed inside a project.
                 </p>
-                <p className="mt-1 text-xs text-gray-500">
-                  {activeTab === "owned"
-                    ? "Use the upload card above to add your first document."
-                    : "Only files explicitly shared with you or permitted by your access policy appear here."}
-                </p>
+              )}
+            </nav>
+          </div>
+        </aside>
+
+        {/* Main Content: Project-Required Upload + Switchable Document Tabs */}
+        <main className="space-y-6 lg:col-span-9">
+          <section className="rounded-xl border border-gray-200 bg-white p-6 shadow-sm">
+            <div>
+              <h2 className="text-base font-semibold text-gray-900">
+                Upload File or Folder
+                {uploadTargetProject ? ` to "${uploadTargetProject.name}"` : ""}
+              </h2>
+              <p className="mt-0.5 text-xs text-gray-500">
+                Uploads are strictly scoped to a project. Pick a folder or file(s) and set classification.
+              </p>
+            </div>
+
+            {!hasProjects ? (
+              <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+                You need at least one project before uploading files or folders.{" "}
+                <button
+                  type="button"
+                  onClick={() => setShowNewProjectModal(true)}
+                  className="font-semibold underline hover:text-amber-950"
+                >
+                  Create a project now
+                </button>
+                .
               </div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="min-w-full divide-y divide-gray-200 text-left text-sm">
-                  <thead>
-                    <tr className="text-xs font-medium uppercase tracking-wider text-gray-500">
-                      <th className="pb-3 pr-4">File Name</th>
-                      <th className="pb-3 px-4">
-                        {activeTab === "owned" ? "Size" : "Shared By"}
-                      </th>
-                      <th className="pb-3 px-4">
-                        {activeTab === "owned" ? "Uploaded" : "Access"}
-                      </th>
-                      <th className="pb-3 pl-4 text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-100">
-                    {visibleDocuments.map((doc) => {
-                      const displayName = doc.fileName || doc.name || doc.id;
-                      return (
-                        <tr key={doc.id} className="hover:bg-gray-50">
-                          <td className="py-3.5 pr-4 font-medium text-gray-900">
-                            {displayName}
-                          </td>
-                          <td className="py-3.5 px-4 text-gray-600">
-                            {activeTab === "owned"
-                              ? formatBytes(doc.size)
-                              : doc.sharedBy || doc.ownerName || doc.ownerEmail || "Authorized User"}
-                          </td>
-                          <td className="py-3.5 px-4 text-gray-600">
-                            {activeTab === "owned"
-                              ? doc.createdAt
-                                ? new Date(doc.createdAt).toLocaleString()
-                                : "—"
-                              : doc.permission || "Permitted"}
-                          </td>
-                          <td className="py-3.5 pl-4 text-right">
-                            <div className="inline-flex items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() => void handleDownload(doc)}
-                                className="rounded-md border border-gray-300 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100"
+              <form onSubmit={handleUpload} className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-12">
+                <div className="sm:col-span-4">
+                  <label className="block text-xs font-medium text-gray-600">
+                    Target Project (Required)
+                  </label>
+                  <select
+                    required
+                    value={uploadProjectId}
+                    onChange={(e) => {
+                      setUploadProjectId(e.target.value);
+                      setSelectedProjectId(e.target.value);
+                    }}
+                    className="mt-1 block w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 focus:border-blue-600 focus:outline-none"
+                  >
+                    {projects.map((project) => (
+                      <option key={project.id} value={project.id}>
+                        {project.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="sm:col-span-3">
+                  <label className="block text-xs font-medium text-gray-600">
+                    Classification
+                  </label>
+                  <select
+                    value={classification}
+                    onChange={(e) =>
+                      setClassification(e.target.value as DocumentClassification)
+                    }
+                    className="mt-1 block w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 focus:border-blue-600 focus:outline-none"
+                  >
+                    <option value="GENERAL">{CLASSIFICATION_POLICY.GENERAL.label}</option>
+                    <option value="CONFIDENTIAL">
+                      {CLASSIFICATION_POLICY.CONFIDENTIAL.label}
+                    </option>
+                  </select>
+                </div>
+
+                <div className="sm:col-span-5">
+                  <label className="block text-xs font-medium text-gray-600">
+                    Select Folder or Files
+                  </label>
+                  <div className="mt-1 flex items-center gap-2">
+                    <input
+                      type="file"
+                      multiple
+                      webkitdirectory=""
+                      {...{ directory: "" }}
+                      onChange={handleSelectionChange}
+                      className="block w-full text-xs text-gray-700 file:mr-3 file:rounded-lg file:border-0 file:bg-blue-50 file:px-3 file:py-2 file:text-xs file:font-medium file:text-blue-700 hover:file:bg-blue-100"
+                    />
+                    <button
+                      type="submit"
+                      disabled={
+                        uploading ||
+                        selectedFiles.length === 0 ||
+                        !(uploadProjectId || selectedProjectId)
+                      }
+                      className="shrink-0 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                    >
+                      {uploading ? "Uploading..." : "Upload"}
+                    </button>
+                  </div>
+                </div>
+              </form>
+            )}
+
+            {selectedFiles.length > 0 && (
+              <p className="mt-2 text-xs text-gray-600">
+                Selected {selectedFiles.length} file{selectedFiles.length > 1 ? "s" : ""} (e.g.{" "}
+                <span className="font-mono">
+                  {selectedFiles[0].webkitRelativePath || selectedFiles[0].name}
+                </span>
+                ).
+              </p>
+            )}
+
+            <p className="mt-2.5 text-xs text-gray-600">
+              <span className="font-medium text-gray-800">
+                {activePolicy.requiredApprovals} approval
+                {activePolicy.requiredApprovals > 1 ? "s" : ""} required:
+              </span>{" "}
+              {activePolicy.description}
+            </p>
+
+            {statusMessage && (
+              <p role="status" className="mt-3 text-sm text-green-700">
+                {statusMessage}
+              </p>
+            )}
+            {error && (
+              <p role="alert" className="mt-3 text-sm text-red-600">
+                {error}
+              </p>
+            )}
+          </section>
+
+          <section className="rounded-xl border border-gray-200 bg-white shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-gray-200 px-6 pt-4">
+              <div role="tablist" aria-label="Document views" className="flex gap-6">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "owned"}
+                  onClick={() => setActiveTab("owned")}
+                  className={`border-b-2 pb-3 text-sm font-medium transition-colors ${
+                    activeTab === "owned"
+                      ? "border-blue-600 text-blue-600"
+                      : "border-transparent text-gray-500 hover:text-gray-800"
+                  }`}
+                >
+                  My Uploaded Files ({filteredOwned.length})
+                </button>
+
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "shared"}
+                  onClick={() => setActiveTab("shared")}
+                  className={`border-b-2 pb-3 text-sm font-medium transition-colors ${
+                    activeTab === "shared"
+                      ? "border-blue-600 text-blue-600"
+                      : "border-transparent text-gray-500 hover:text-gray-800"
+                  }`}
+                >
+                  Shared With Me ({filteredShared.length})
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void loadWorkspace()}
+                className="mb-2 rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50"
+              >
+                Refresh
+              </button>
+            </div>
+
+            <div className="p-6">
+              {!activeProject ? (
+                <div className="rounded-lg border border-dashed border-gray-300 bg-gray-50 p-8 text-center">
+                  <p className="text-sm font-medium text-gray-800">
+                    No project selected.
+                  </p>
+                  <p className="mt-1 text-xs text-gray-500">
+                    Create or select a project on the left to view and upload files or folders.
+                  </p>
+                </div>
+              ) : visibleDocuments.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-gray-300 bg-gray-50 p-8 text-center">
+                  <p className="text-sm font-medium text-gray-800">
+                    {activeTab === "owned"
+                      ? `No uploaded files in "${activeProject.name}" yet.`
+                      : `No shared files in "${activeProject.name}" yet.`}
+                  </p>
+                  <p className="mt-1 text-xs text-gray-500">
+                    {activeTab === "owned"
+                      ? "Upload a file or folder into this project using the form above."
+                      : "Only documents explicitly shared with you or permitted under your project access policy appear here."}
+                  </p>
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="min-w-full divide-y divide-gray-200 text-left text-sm">
+                    <thead>
+                      <tr className="text-xs font-medium uppercase tracking-wider text-gray-500">
+                        <th className="pb-3 pr-4">File / Path</th>
+                        <th className="pb-3 px-4">Project</th>
+                        <th className="pb-3 px-4">Classification</th>
+                        <th className="pb-3 px-4">
+                          {activeTab === "owned" ? "Size" : "Shared By"}
+                        </th>
+                        <th className="pb-3 px-4">
+                          {activeTab === "owned" ? "Status" : "Permission"}
+                        </th>
+                        <th className="pb-3 pl-4 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100">
+                      {visibleDocuments.map((doc) => {
+                        const displayName =
+                          doc.relativePath || doc.fileName || doc.title || doc.name || doc.id;
+                        const projName = doc.projectName || activeProject.name;
+                        const docClass = (doc.classification || "GENERAL").toUpperCase();
+                        return (
+                          <tr key={doc.id} className="hover:bg-gray-50">
+                            <td className="py-3.5 pr-4 font-medium text-gray-900">
+                              {displayName}
+                            </td>
+                            <td className="py-3.5 px-4 text-gray-600">{projName}</td>
+                            <td className="py-3.5 px-4">
+                              <span
+                                className={`rounded-md px-2 py-0.5 text-xs font-medium ${
+                                  docClass === "CONFIDENTIAL"
+                                    ? "bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-600/20"
+                                    : "bg-gray-100 text-gray-700"
+                                }`}
                               >
-                                Download
-                              </button>
-                              {activeTab === "owned" && (
+                                {docClass}
+                              </span>
+                            </td>
+                            <td className="py-3.5 px-4 text-gray-600">
+                              {activeTab === "owned"
+                                ? formatBytes(doc.size)
+                                : doc.sharedBy || doc.ownerName || doc.ownerEmail || "Authorized User"}
+                            </td>
+                            <td className="py-3.5 px-4 text-gray-600">
+                              {activeTab === "owned"
+                                ? doc.status || "AVAILABLE"
+                                : doc.permission || "VIEW_DOWNLOAD"}
+                            </td>
+                            <td className="py-3.5 pl-4 text-right">
+                              <div className="inline-flex items-center gap-2">
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    setStatusMessage(
-                                      `Access sharing controls for "${displayName}" will connect to your permission policy API.`
-                                    )
-                                  }
-                                  className="rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100"
+                                  onClick={() => void handleDownload(doc)}
+                                  className="rounded-md border border-gray-300 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100"
                                 >
-                                  Share
+                                  Download
                                 </button>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+                                {activeTab === "owned" && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setStatusMessage(
+                                        `Share workflow for "${displayName}" (${docClass}) will route for approval before sharing.`
+                                      )
+                                    }
+                                    className="rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100"
+                                  >
+                                    Share
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </section>
+        </main>
+      </div>
+
+      {/* Create Project Modal */}
+      {showNewProjectModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="new-project-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4"
+        >
+          <div className="w-full max-w-md rounded-xl border border-gray-200 bg-white p-6 shadow-lg">
+            <h3 id="new-project-title" className="text-lg font-semibold text-gray-900">
+              Create Project
+            </h3>
+            <p className="mt-1 text-sm text-gray-600">
+              Create an organization-scoped project container for uploading and sharing files or folders.
+            </p>
+
+            <form onSubmit={handleCreateProject} className="mt-4 space-y-4">
+              <div>
+                <label
+                  htmlFor="projectName"
+                  className="block text-sm font-medium text-gray-700"
+                >
+                  Project Name
+                </label>
+                <input
+                  id="projectName"
+                  type="text"
+                  required
+                  value={newProjectName}
+                  onChange={(e) => setNewProjectName(e.target.value)}
+                  placeholder="e.g., Q4 Vendor Audit or Customer Onboarding"
+                  className="mt-1 block w-full rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-900 focus:border-blue-600 focus:outline-none"
+                />
               </div>
-            )}
+
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowNewProjectModal(false)}
+                  className="rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={creatingProject || !newProjectName.trim()}
+                  className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                >
+                  {creatingProject ? "Creating..." : "Create"}
+                </button>
+              </div>
+            </form>
           </div>
-        </section>
-      </main>
+        </div>
+      )}
     </div>
   );
 }
