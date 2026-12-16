@@ -83,4 +83,22 @@ public class UserEntity {
 
     public OffsetDateTime getUpdatedAt() { return updatedAt; }
     public void setUpdatedAt(OffsetDateTime updatedAt) { this.updatedAt = updatedAt; }
+
+    @Column(name = "sponsor_user_id")
+    private UUID sponsorUserId;
+
+    @Column(name = "access_expires_at")
+    private OffsetDateTime accessExpiresAt;
+
+    @Column(name = "review_due_at")
+    private OffsetDateTime reviewDueAt;
+
+    public UUID getSponsorUserId() { return sponsorUserId; }
+    public void setSponsorUserId(UUID sponsorUserId) { this.sponsorUserId = sponsorUserId; }
+
+    public OffsetDateTime getAccessExpiresAt() { return accessExpiresAt; }
+    public void setAccessExpiresAt(OffsetDateTime accessExpiresAt) { this.accessExpiresAt = accessExpiresAt; }
+
+    public OffsetDateTime getReviewDueAt() { return reviewDueAt; }
+    public void setReviewDueAt(OffsetDateTime reviewDueAt) { this.reviewDueAt = reviewDueAt; }
 }

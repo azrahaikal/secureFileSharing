@@ -29,7 +29,7 @@ public class DevOpenSecurityConfig {
             "http://localhost:3000",
             "http://10.13.1.76:3000"
         ));
-        config.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "OPTIONS"));
+        config.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
         config.setAllowedHeaders(List.of("*"));
         config.setExposedHeaders(List.of("X-Correlation-ID", "Content-Disposition"));
         config.setAllowCredentials(true);

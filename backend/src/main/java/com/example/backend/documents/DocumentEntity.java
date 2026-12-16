@@ -14,13 +14,28 @@ public class DocumentEntity {
     @Id
     private UUID id;
 
+    @Column(name = "project_id")
+    private UUID projectId;
+
+    @Column(name = "owner_user_id")
+    private UUID ownerUserId;
+
     @Column(name = "original_filename", nullable = false)
     private String originalFilename;
+
+    @Column(name = "relative_path", length = 1024)
+    private String relativePath;
+
+    @Column(nullable = false, length = 32)
+    private String classification = "GENERAL";
+
+    @Column(name = "required_approvals", nullable = false)
+    private int requiredApprovals = 1;
 
     @Column(nullable = false)
     private String title;
 
-    @Column(nullable = false)
+    @Column(nullable = false, length = 32)
     private String status;
 
     @Column(name = "current_version_id")
@@ -40,12 +55,52 @@ public class DocumentEntity {
         this.id = id;
     }
 
+    public UUID getProjectId() {
+        return projectId;
+    }
+
+    public void setProjectId(UUID projectId) {
+        this.projectId = projectId;
+    }
+
+    public UUID getOwnerUserId() {
+        return ownerUserId;
+    }
+
+    public void setOwnerUserId(UUID ownerUserId) {
+        this.ownerUserId = ownerUserId;
+    }
+
     public String getOriginalFilename() {
         return originalFilename;
     }
 
     public void setOriginalFilename(String originalFilename) {
         this.originalFilename = originalFilename;
+    }
+
+    public String getRelativePath() {
+        return relativePath;
+    }
+
+    public void setRelativePath(String relativePath) {
+        this.relativePath = relativePath;
+    }
+
+    public String getClassification() {
+        return classification;
+    }
+
+    public void setClassification(String classification) {
+        this.classification = classification;
+    }
+
+    public int getRequiredApprovals() {
+        return requiredApprovals;
+    }
+
+    public void setRequiredApprovals(int requiredApprovals) {
+        this.requiredApprovals = requiredApprovals;
     }
 
     public String getTitle() {

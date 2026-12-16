@@ -1,8 +1,9 @@
 "use client";
 
-import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { createCorrelationId, getApiBaseUrl } from "../services/api";
+import AdminOnboardingPanel from "../components/AdminOnboardingPanel";
 
 type ActiveTab = "owned" | "shared";
 type DocumentClassification = "GENERAL" | "CONFIDENTIAL";
@@ -20,12 +21,14 @@ interface DocumentItem {
   projectId?: string;
   projectName?: string;
   relativePath?: string;
+  originalFilename?: string;
   title?: string;
   name?: string;
   fileName?: string;
   classification?: string;
   status?: string;
   size?: number;
+  sizeBytes?: number;
   contentType?: string;
   createdAt?: string;
   ownerName?: string;
@@ -35,11 +38,21 @@ interface DocumentItem {
   sharedWithCurrentUser?: boolean;
 }
 
+interface SubfolderEntry {
+  name: string;
+  fullPath: string;
+  fileCount: number;
+  totalBytes: number;
+  latestCreatedAt?: string;
+  documents: DocumentItem[];
+}
+
 interface CurrentUser {
   userId: string;
   username: string;
   email: string;
   organizationId?: string;
+  roles?: string[];
 }
 
 const CLASSIFICATION_POLICY: Record<
@@ -70,8 +83,43 @@ function formatBytes(bytes?: number): string {
   return `${value >= 10 || index === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`;
 }
 
+function formatDate(iso?: string): string {
+  if (!iso) return "—";
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return "—";
+  return parsed.toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function normalizeDocPath(doc: DocumentItem): string {
+  const raw =
+    doc.relativePath ||
+    doc.fileName ||
+    doc.originalFilename ||
+    doc.name ||
+    doc.title ||
+    `document-${doc.id}`;
+  return raw
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\/+|\/+$/g, "");
+}
+
+function getDocSize(doc: DocumentItem): number | undefined {
+  if (typeof doc.size === "number") return doc.size;
+  if (typeof doc.sizeBytes === "number") return doc.sizeBytes;
+  return undefined;
+}
+
 export default function HomePage() {
   const router = useRouter();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
 
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const [projects, setProjects] = useState<ProjectItem[]>([]);
@@ -82,6 +130,7 @@ export default function HomePage() {
   const [creatingProject, setCreatingProject] = useState(false);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>("owned");
+  const [currentFolderPath, setCurrentFolderPath] = useState<string[]>([]);
   const [ownedDocuments, setOwnedDocuments] = useState<DocumentItem[]>([]);
   const [sharedDocuments, setSharedDocuments] = useState<DocumentItem[]>([]);
 
@@ -89,6 +138,7 @@ export default function HomePage() {
   const [classification, setClassification] = useState<DocumentClassification>("GENERAL");
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [deletingIds, setDeletingIds] = useState<Record<string, boolean>>({});
 
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -111,14 +161,15 @@ export default function HomePage() {
       }
 
       if (meResponse.ok) {
-        const meData = await meResponse.json();
-        setCurrentUser({
-          userId: String(meData.userId ?? ""),
-          username: String(meData.username || meData.email || "User"),
-          email: String(meData.email ?? ""),
-          organizationId: meData.organizationId ? String(meData.organizationId) : undefined,
-        });
-      }
+      const meData = await meResponse.json();
+      setCurrentUser({
+        userId: String(meData.userId ?? ""),
+        username: String(meData.username || meData.email || "User"),
+        email: String(meData.email ?? ""),
+        organizationId: meData.organizationId ? String(meData.organizationId) : undefined,
+        roles: Array.isArray(meData.roles) ? meData.roles.map(String) : [],
+      });
+    }
 
       const [projectsResponse, docsResponse] = await Promise.all([
         fetch(`${getApiBaseUrl()}/projects`, {
@@ -254,6 +305,7 @@ export default function HomePage() {
       setProjects((prev) => [created, ...prev]);
       setSelectedProjectId(created.id);
       setUploadProjectId(created.id);
+      setCurrentFolderPath([]);
       setNewProjectName("");
       setShowNewProjectModal(false);
       setStatusMessage(`Project "${created.name}" created.`);
@@ -268,6 +320,8 @@ export default function HomePage() {
     const files = event.target.files ? Array.from(event.target.files) : [];
     setSelectedFiles(files);
     setStatusMessage(null);
+    setError(null);
+    event.target.value = "";
   }
 
   async function handleUpload(event: FormEvent<HTMLFormElement>) {
@@ -352,12 +406,15 @@ export default function HomePage() {
   async function handleDownload(doc: DocumentItem) {
     setError(null);
     try {
-      const response = await fetch(`${getApiBaseUrl()}/documents/${encodeURIComponent(doc.id)}`, {
-        headers: {
-          "X-Correlation-ID": createCorrelationId(),
-        },
-        credentials: "include",
-      });
+      const response = await fetch(
+        `${getApiBaseUrl()}/documents/${encodeURIComponent(doc.id)}/download`,
+        {
+          headers: {
+            "X-Correlation-ID": createCorrelationId(),
+          },
+          credentials: "include",
+        }
+      );
 
       if (response.status === 401) {
         router.replace("/login");
@@ -369,7 +426,12 @@ export default function HomePage() {
       }
 
       const blob = await response.blob();
-      const fileName = doc.fileName || doc.name || doc.title || `document-${doc.id}`;
+      const fileName =
+        doc.fileName ||
+        doc.originalFilename ||
+        doc.name ||
+        doc.title ||
+        `document-${doc.id}`;
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
@@ -383,6 +445,104 @@ export default function HomePage() {
     }
   }
 
+  async function handleDeleteDocument(doc: DocumentItem, displayName: string) {
+    if (!window.confirm(`Delete "${displayName}"? This cannot be undone.`)) {
+      return;
+    }
+
+    setError(null);
+    setStatusMessage(null);
+    setDeletingIds((prev) => ({ ...prev, [doc.id]: true }));
+
+    try {
+      const response = await fetch(
+        `${getApiBaseUrl()}/documents/${encodeURIComponent(doc.id)}`,
+        {
+          method: "DELETE",
+          headers: {
+            "X-Correlation-ID": createCorrelationId(),
+          },
+          credentials: "include",
+        }
+      );
+
+      if (response.status === 401) {
+        router.replace("/login");
+        return;
+      }
+
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.message || `Delete failed (${response.status})`);
+      }
+
+      setStatusMessage(`Deleted "${displayName}".`);
+      await loadWorkspace();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not delete file.");
+    } finally {
+      setDeletingIds((prev) => {
+        const next = { ...prev };
+        delete next[doc.id];
+        return next;
+      });
+    }
+  }
+
+  async function handleDeleteFolder(folder: SubfolderEntry) {
+    if (
+      !window.confirm(
+        `Delete folder "${folder.name}" and all ${folder.fileCount} file(s) inside it? This cannot be undone.`
+      )
+    ) {
+      return;
+    }
+
+    setError(null);
+    setStatusMessage(null);
+    setDeletingIds((prev) => ({ ...prev, [folder.fullPath]: true }));
+
+    try {
+      for (const doc of folder.documents) {
+        const response = await fetch(
+          `${getApiBaseUrl()}/documents/${encodeURIComponent(doc.id)}`,
+          {
+            method: "DELETE",
+            headers: {
+              "X-Correlation-ID": createCorrelationId(),
+            },
+            credentials: "include",
+          }
+        );
+
+        if (response.status === 401) {
+          router.replace("/login");
+          return;
+        }
+
+        if (!response.ok) {
+          const errData = await response.json().catch(() => ({}));
+          throw new Error(
+            errData.message || `Failed to delete "${normalizeDocPath(doc)}" (${response.status})`
+          );
+        }
+      }
+
+      setStatusMessage(
+        `Deleted folder "${folder.name}" (${folder.fileCount} file${folder.fileCount === 1 ? "" : "s"}).`
+      );
+      await loadWorkspace();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not delete folder.");
+    } finally {
+      setDeletingIds((prev) => {
+        const next = { ...prev };
+        delete next[folder.fullPath];
+        return next;
+      });
+    }
+  }
+
   const filteredOwned = useMemo(() => {
     if (!selectedProjectId) return [];
     return ownedDocuments.filter((d) => d.projectId === selectedProjectId);
@@ -393,6 +553,64 @@ export default function HomePage() {
     return sharedDocuments.filter((d) => d.projectId === selectedProjectId);
   }, [sharedDocuments, selectedProjectId]);
 
+  const tabDocuments = activeTab === "owned" ? filteredOwned : filteredShared;
+
+  const { subfolders, directFiles } = useMemo(() => {
+    const prefixSegments = currentFolderPath;
+    const prefixString = prefixSegments.length > 0 ? `${prefixSegments.join("/")}/` : "";
+
+    const folderMap = new Map<string, SubfolderEntry>();
+    const filesHere: Array<{ doc: DocumentItem; itemName: string }> = [];
+
+    for (const doc of tabDocuments) {
+      const fullPath = normalizeDocPath(doc);
+      if (prefixString && !fullPath.startsWith(prefixString)) {
+        continue;
+      }
+
+      const remainder = prefixString ? fullPath.slice(prefixString.length) : fullPath;
+      if (!remainder) continue;
+
+      const slashIndex = remainder.indexOf("/");
+      if (slashIndex === -1) {
+        filesHere.push({ doc, itemName: remainder });
+      } else {
+        const folderName = remainder.slice(0, slashIndex);
+        const childFullPath = prefixString ? `${prefixString}${folderName}` : folderName;
+        const existing = folderMap.get(folderName);
+        const docSize = getDocSize(doc) ?? 0;
+
+        if (existing) {
+          existing.fileCount += 1;
+          existing.totalBytes += docSize;
+          existing.documents.push(doc);
+          if (
+            doc.createdAt &&
+            (!existing.latestCreatedAt || doc.createdAt > existing.latestCreatedAt)
+          ) {
+            existing.latestCreatedAt = doc.createdAt;
+          }
+        } else {
+          folderMap.set(folderName, {
+            name: folderName,
+            fullPath: childFullPath,
+            fileCount: 1,
+            totalBytes: docSize,
+            latestCreatedAt: doc.createdAt,
+            documents: [doc],
+          });
+        }
+      }
+    }
+
+    const sortedFolders = Array.from(folderMap.values()).sort((a, b) =>
+      a.name.localeCompare(b.name)
+    );
+    const sortedFiles = filesHere.sort((a, b) => a.itemName.localeCompare(b.itemName));
+
+    return { subfolders: sortedFolders, directFiles: sortedFiles };
+  }, [tabDocuments, currentFolderPath]);
+
   if (loading || !authorized) {
     return (
       <main className="flex min-h-screen items-center justify-center bg-gray-50 px-4">
@@ -401,11 +619,11 @@ export default function HomePage() {
     );
   }
 
-  const visibleDocuments = activeTab === "owned" ? filteredOwned : filteredShared;
   const activeProject = projects.find((p) => p.id === selectedProjectId);
   const uploadTargetProject = projects.find((p) => p.id === (uploadProjectId || selectedProjectId));
   const activePolicy = CLASSIFICATION_POLICY[classification];
   const hasProjects = projects.length > 0;
+  const totalExplorerRows = subfolders.length + directFiles.length;
 
   return (
     <div className="min-h-screen bg-gray-50 text-gray-900">
@@ -469,6 +687,7 @@ export default function HomePage() {
                   onClick={() => {
                     setSelectedProjectId(project.id);
                     setUploadProjectId(project.id);
+                    setCurrentFolderPath([]);
                   }}
                   className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors ${
                     selectedProjectId === project.id
@@ -494,8 +713,11 @@ export default function HomePage() {
           </div>
         </aside>
 
-        {/* Main Content: Project-Required Upload + Switchable Document Tabs */}
+        {/* Main Content: Project-Required Upload + Drill-Down Folder Explorer */}
         <main className="space-y-6 lg:col-span-9">
+
+              {currentUser?.roles?.includes("INTERNAL_ADMIN") && <AdminOnboardingPanel />}
+
           <section className="rounded-xl border border-gray-200 bg-white p-6 shadow-sm">
             <div>
               <h2 className="text-base font-semibold text-gray-900">
@@ -531,6 +753,7 @@ export default function HomePage() {
                     onChange={(e) => {
                       setUploadProjectId(e.target.value);
                       setSelectedProjectId(e.target.value);
+                      setCurrentFolderPath([]);
                     }}
                     className="mt-1 block w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 focus:border-blue-600 focus:outline-none"
                   >
@@ -562,17 +785,39 @@ export default function HomePage() {
 
                 <div className="sm:col-span-5">
                   <label className="block text-xs font-medium text-gray-600">
-                    Select Folder or Files
+                    Select Files or Folder
                   </label>
-                  <div className="mt-1 flex items-center gap-2">
+                  <div className="mt-1 flex flex-wrap items-center gap-2">
                     <input
+                      ref={fileInputRef}
+                      type="file"
+                      multiple
+                      onChange={handleSelectionChange}
+                      className="hidden"
+                    />
+                    <input
+                      ref={folderInputRef}
                       type="file"
                       multiple
                       webkitdirectory=""
                       {...{ directory: "" }}
                       onChange={handleSelectionChange}
-                      className="block w-full text-xs text-gray-700 file:mr-3 file:rounded-lg file:border-0 file:bg-blue-50 file:px-3 file:py-2 file:text-xs file:font-medium file:text-blue-700 hover:file:bg-blue-100"
+                      className="hidden"
                     />
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs font-medium text-gray-700 hover:bg-gray-50"
+                    >
+                      Choose Files
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => folderInputRef.current?.click()}
+                      className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs font-medium text-gray-700 hover:bg-gray-50"
+                    >
+                      Choose Folder
+                    </button>
                     <button
                       type="submit"
                       disabled={
@@ -626,7 +871,10 @@ export default function HomePage() {
                   type="button"
                   role="tab"
                   aria-selected={activeTab === "owned"}
-                  onClick={() => setActiveTab("owned")}
+                  onClick={() => {
+                    setActiveTab("owned");
+                    setCurrentFolderPath([]);
+                  }}
                   className={`border-b-2 pb-3 text-sm font-medium transition-colors ${
                     activeTab === "owned"
                       ? "border-blue-600 text-blue-600"
@@ -640,7 +888,10 @@ export default function HomePage() {
                   type="button"
                   role="tab"
                   aria-selected={activeTab === "shared"}
-                  onClick={() => setActiveTab("shared")}
+                  onClick={() => {
+                    setActiveTab("shared");
+                    setCurrentFolderPath([]);
+                  }}
                   className={`border-b-2 pb-3 text-sm font-medium transition-colors ${
                     activeTab === "shared"
                       ? "border-blue-600 text-blue-600"
@@ -670,99 +921,233 @@ export default function HomePage() {
                     Create or select a project on the left to view and upload files or folders.
                   </p>
                 </div>
-              ) : visibleDocuments.length === 0 ? (
-                <div className="rounded-lg border border-dashed border-gray-300 bg-gray-50 p-8 text-center">
-                  <p className="text-sm font-medium text-gray-800">
-                    {activeTab === "owned"
-                      ? `No uploaded files in "${activeProject.name}" yet.`
-                      : `No shared files in "${activeProject.name}" yet.`}
-                  </p>
-                  <p className="mt-1 text-xs text-gray-500">
-                    {activeTab === "owned"
-                      ? "Upload a file or folder into this project using the form above."
-                      : "Only documents explicitly shared with you or permitted under your project access policy appear here."}
-                  </p>
-                </div>
               ) : (
-                <div className="overflow-x-auto">
-                  <table className="min-w-full divide-y divide-gray-200 text-left text-sm">
-                    <thead>
-                      <tr className="text-xs font-medium uppercase tracking-wider text-gray-500">
-                        <th className="pb-3 pr-4">File / Path</th>
-                        <th className="pb-3 px-4">Project</th>
-                        <th className="pb-3 px-4">Classification</th>
-                        <th className="pb-3 px-4">
-                          {activeTab === "owned" ? "Size" : "Shared By"}
-                        </th>
-                        <th className="pb-3 px-4">
-                          {activeTab === "owned" ? "Status" : "Permission"}
-                        </th>
-                        <th className="pb-3 pl-4 text-right">Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-gray-100">
-                      {visibleDocuments.map((doc) => {
-                        const displayName =
-                          doc.relativePath || doc.fileName || doc.title || doc.name || doc.id;
-                        const projName = doc.projectName || activeProject.name;
-                        const docClass = (doc.classification || "GENERAL").toUpperCase();
+                <>
+                  {/* Breadcrumb Bar */}
+                  <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gray-200 bg-gray-50 px-3.5 py-2 text-xs">
+                    <nav aria-label="Folder breadcrumbs" className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setCurrentFolderPath([])}
+                        className={`rounded px-1.5 py-0.5 font-medium ${
+                          currentFolderPath.length === 0
+                            ? "bg-blue-100 text-blue-800"
+                            : "text-gray-700 hover:bg-gray-200"
+                        }`}
+                      >
+                        {activeProject.name} (Root)
+                      </button>
+
+                      {currentFolderPath.map((segment, idx) => {
+                        const targetPath = currentFolderPath.slice(0, idx + 1);
+                        const isLast = idx === currentFolderPath.length - 1;
                         return (
-                          <tr key={doc.id} className="hover:bg-gray-50">
-                            <td className="py-3.5 pr-4 font-medium text-gray-900">
-                              {displayName}
-                            </td>
-                            <td className="py-3.5 px-4 text-gray-600">{projName}</td>
-                            <td className="py-3.5 px-4">
-                              <span
-                                className={`rounded-md px-2 py-0.5 text-xs font-medium ${
-                                  docClass === "CONFIDENTIAL"
-                                    ? "bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-600/20"
-                                    : "bg-gray-100 text-gray-700"
-                                }`}
-                              >
-                                {docClass}
-                              </span>
-                            </td>
-                            <td className="py-3.5 px-4 text-gray-600">
-                              {activeTab === "owned"
-                                ? formatBytes(doc.size)
-                                : doc.sharedBy || doc.ownerName || doc.ownerEmail || "Authorized User"}
-                            </td>
-                            <td className="py-3.5 px-4 text-gray-600">
-                              {activeTab === "owned"
-                                ? doc.status || "AVAILABLE"
-                                : doc.permission || "VIEW_DOWNLOAD"}
-                            </td>
-                            <td className="py-3.5 pl-4 text-right">
-                              <div className="inline-flex items-center gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() => void handleDownload(doc)}
-                                  className="rounded-md border border-gray-300 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100"
-                                >
-                                  Download
-                                </button>
-                                {activeTab === "owned" && (
+                          <span key={targetPath.join("/")} className="flex items-center gap-1.5">
+                            <span className="text-gray-400">/</span>
+                            <button
+                              type="button"
+                              onClick={() => setCurrentFolderPath(targetPath)}
+                              className={`rounded px-1.5 py-0.5 font-medium ${
+                                isLast
+                                  ? "bg-blue-100 text-blue-800"
+                                  : "text-gray-700 hover:bg-gray-200"
+                              }`}
+                            >
+                              {segment}
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </nav>
+
+                    {currentFolderPath.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setCurrentFolderPath((prev) => prev.slice(0, -1))}
+                        className="rounded border border-gray-300 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100"
+                      >
+                        ↑ Up One Level
+                      </button>
+                    )}
+                  </div>
+
+                  {totalExplorerRows === 0 ? (
+                    <div className="rounded-lg border border-dashed border-gray-300 bg-gray-50 p-8 text-center">
+                      <p className="text-sm font-medium text-gray-800">
+                        {currentFolderPath.length > 0
+                          ? `This folder ("${currentFolderPath[currentFolderPath.length - 1]}") is empty.`
+                          : activeTab === "owned"
+                            ? `No uploaded files in "${activeProject.name}" yet.`
+                            : `No shared files in "${activeProject.name}" yet.`}
+                      </p>
+                      <p className="mt-1 text-xs text-gray-500">
+                        {currentFolderPath.length > 0
+                          ? "Use the breadcrumb bar above to return to a parent folder."
+                          : activeTab === "owned"
+                            ? "Upload a file or folder into this project using the form above."
+                            : "Only documents explicitly shared with you or permitted under your project access policy appear here."}
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="min-w-full divide-y divide-gray-200 text-left text-sm">
+                        <thead>
+                          <tr className="text-xs font-medium uppercase tracking-wider text-gray-500">
+                            <th className="pb-3 pr-4">Name</th>
+                            <th className="pb-3 px-4">Type</th>
+                            <th className="pb-3 px-4">Classification</th>
+                            <th className="pb-3 px-4">
+                              {activeTab === "owned" ? "Size" : "Shared By"}
+                            </th>
+                            <th className="pb-3 px-4">
+                              {activeTab === "owned" ? "Status" : "Permission"}
+                            </th>
+                            <th className="pb-3 px-4">Date</th>
+                            <th className="pb-3 pl-4">Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-gray-100">
+                          {/* Subfolders first */}
+                          {subfolders.map((folder) => {
+                            const isDeletingFolder = Boolean(deletingIds[folder.fullPath]);
+                            return (
+                              <tr key={folder.fullPath} className="hover:bg-blue-50/40">
+                                <td className="py-3 pr-4 font-medium text-gray-900">
                                   <button
                                     type="button"
                                     onClick={() =>
-                                      setStatusMessage(
-                                        `Share workflow for "${displayName}" (${docClass}) will route for approval before sharing.`
-                                      )
+                                      setCurrentFolderPath((prev) => [...prev, folder.name])
                                     }
-                                    className="rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100"
+                                    className="inline-flex items-center gap-2 text-left font-medium text-blue-700 hover:underline"
                                   >
-                                    Share
+                                    <span aria-hidden="true">📁</span>
+                                    <span>{folder.name}</span>
                                   </button>
-                                )}
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                                </td>
+                                <td className="py-3 px-4 text-xs text-gray-500">
+                                  Folder ({folder.fileCount} file{folder.fileCount === 1 ? "" : "s"})
+                                </td>
+                                <td className="py-3 px-4 text-xs text-gray-400">—</td>
+                                <td className="py-3 px-4 text-gray-600">
+                                  {activeTab === "owned"
+                                    ? formatBytes(folder.totalBytes)
+                                    : "Authorized User"}
+                                </td>
+                                <td className="py-3 px-4 text-xs text-gray-500">FOLDER</td>
+                                <td className="py-3 px-4 whitespace-nowrap text-xs text-gray-600">
+                                  {formatDate(folder.latestCreatedAt)}
+                                </td>
+                                <td className="py-3 pl-4 text-right">
+                                  <div className="inline-flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setCurrentFolderPath((prev) => [...prev, folder.name])
+                                      }
+                                      className="rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100"
+                                    >
+                                      Open
+                                    </button>
+                                    {activeTab === "owned" && (
+                                      <button
+                                        type="button"
+                                        disabled={isDeletingFolder}
+                                        onClick={() => void handleDeleteFolder(folder)}
+                                        className="rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100 disabled:opacity-50"
+                                      >
+                                        {isDeletingFolder ? "Deleting..." : "Delete"}
+                                      </button>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+
+                          {/* Files inside current folder */}
+                          {directFiles.map(({ doc, itemName }) => {
+                            const docClass = (doc.classification || "GENERAL").toUpperCase();
+                            const isDeletingFile = Boolean(deletingIds[doc.id]);
+                            return (
+                              <tr key={doc.id} className="hover:bg-gray-50">
+                                <td className="py-3 pr-4 font-medium text-gray-900">
+                                  <span className="inline-flex items-center gap-2">
+                                    <span aria-hidden="true">📄</span>
+                                    <span>{itemName}</span>
+                                  </span>
+                                </td>
+                                <td className="py-3 px-4 text-xs text-gray-500">File</td>
+                                <td className="py-3 px-4">
+                                  <span
+                                    className={`rounded-md px-2 py-0.5 text-xs font-medium ${
+                                      docClass === "CONFIDENTIAL"
+                                        ? "bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-600/20"
+                                        : "bg-gray-100 text-gray-700"
+                                    }`}
+                                  >
+                                    {docClass}
+                                  </span>
+                                </td>
+                                <td className="py-3 px-4 text-gray-600">
+                                  {activeTab === "owned"
+                                    ? formatBytes(getDocSize(doc))
+                                    : doc.sharedBy ||
+                                      doc.ownerName ||
+                                      doc.ownerEmail ||
+                                      "Authorized User"}
+                                </td>
+                                <td className="py-3 px-4 text-gray-600">
+                                  {activeTab === "owned"
+                                    ? doc.status || "AVAILABLE"
+                                    : doc.permission || "VIEW_DOWNLOAD"}
+                                </td>
+                                <td className="py-3 px-4 whitespace-nowrap text-xs text-gray-600">
+                                  {formatDate(doc.createdAt)}
+                                </td>
+                                <td className="py-3 pl-4 text-right">
+                                  <div className="inline-flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleDownload(doc)}
+                                      className="rounded-md border border-gray-300 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100"
+                                    >
+                                      Download
+                                    </button>
+                                    {activeTab === "owned" && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setStatusMessage(
+                                              `Share workflow for "${itemName}" (${docClass}) will route for approval before sharing.`
+                                            )
+                                          }
+                                          className="rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100"
+                                        >
+                                          Share
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={isDeletingFile}
+                                          onClick={() =>
+                                            void handleDeleteDocument(doc, itemName)
+                                          }
+                                          className="rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100 disabled:opacity-50"
+                                        >
+                                          {isDeletingFile ? "Deleting..." : "Delete"}
+                                        </button>
+                                      </>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           </section>
@@ -799,7 +1184,7 @@ export default function HomePage() {
                   required
                   value={newProjectName}
                   onChange={(e) => setNewProjectName(e.target.value)}
-                  placeholder="e.g., Q4 Vendor Audit or Customer Onboarding"
+                  placeholder=""
                   className="mt-1 block w-full rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-900 focus:border-blue-600 focus:outline-none"
                 />
               </div>

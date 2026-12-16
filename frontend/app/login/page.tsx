@@ -56,8 +56,7 @@ function LoginForm() {
         return;
       }
 
-      router.push("/");
-      router.refresh();
+      window.location.assign("/");
     } catch {
       setError("Could not reach the server. Please try again.");
     } finally {
@@ -98,8 +97,7 @@ function LoginForm() {
         return;
       }
 
-      router.push("/");
-      router.refresh();
+      window.location.assign("/");
     } catch {
       setError("Could not reach the server. Please try again.");
     } finally {

@@ -7,6 +7,11 @@ import java.time.OffsetDateTime;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.Map;
+import com.example.backend.accesscontrol.RoleEntity;
+import com.example.backend.accesscontrol.RoleRepository;
+import com.example.backend.accesscontrol.UserRoleRepository;
+import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import org.springframework.http.HttpHeaders;
@@ -38,6 +43,8 @@ public class AuthController {
         private final OrganizationRepository organizationRepository;
         private final UserRepository userRepository;
         private final MfaFactorRepository mfaFactorRepository;
+        private final UserRoleRepository userRoleRepository;
+        private final RoleRepository roleRepository;
         private final PasswordEncoder passwordEncoder;
         private final TotpService totpService;
         private final SessionService sessionService;
@@ -46,15 +53,19 @@ public class AuthController {
                 OrganizationRepository organizationRepository,
                 UserRepository userRepository,
                 MfaFactorRepository mfaFactorRepository,
+                UserRoleRepository userRoleRepository,
+                RoleRepository roleRepository,
                 PasswordEncoder passwordEncoder,
                 TotpService totpService,
                 SessionService sessionService) {
-        this.organizationRepository = organizationRepository;
-        this.userRepository = userRepository;
-        this.mfaFactorRepository = mfaFactorRepository;
-        this.passwordEncoder = passwordEncoder;
-        this.totpService = totpService;
-        this.sessionService = sessionService;
+                this.organizationRepository = organizationRepository;
+                this.userRepository = userRepository;
+                this.mfaFactorRepository = mfaFactorRepository;
+                this.userRoleRepository = userRoleRepository;
+                this.roleRepository = roleRepository;
+                this.passwordEncoder = passwordEncoder;
+                this.totpService = totpService;
+                this.sessionService = sessionService;
         }
 
     private final SecureRandom secureRandom = new SecureRandom();
@@ -74,74 +85,84 @@ public class AuthController {
     @PostMapping("/register")
     @Transactional
     public ResponseEntity<?> register(
-            @RequestBody RegisterRequest request,
+            @RequestBody(required = false) RegisterRequest request,
             @RequestHeader(value = CORRELATION_HEADER, required = false) String correlationId) {
         String traceId = resolveCorrelationId(correlationId);
-
-        if (request == null
-                || !StringUtils.hasText(request.email())
-                || !StringUtils.hasText(request.password())) {
-            return ResponseEntity.badRequest()
-                    .header(CORRELATION_HEADER, traceId)
-                    .body(Map.of("message", "Email and password are required."));
-        }
-
-        if (request.password().length() < 12) {
-            return ResponseEntity.badRequest()
-                    .header(CORRELATION_HEADER, traceId)
-                    .body(Map.of("message", "Password must be at least 12 characters long."));
-        }
-
-        String normalizedEmail = request.email().trim().toLowerCase();
-        if (userRepository.existsByEmailIgnoreCase(normalizedEmail)) {
-            return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .header(CORRELATION_HEADER, traceId)
-                    .body(Map.of("message", "An account with this email already exists."));
-        }
-
-        OrganizationEntity org = resolveDefaultOrganization();
-        OffsetDateTime now = OffsetDateTime.now();
-        UUID userId = UUID.randomUUID();
-
-        UserEntity user = new UserEntity();
-        user.setId(userId);
-        user.setOrganizationId(org.getId());
-        user.setEmail(normalizedEmail);
-        user.setFullName(StringUtils.hasText(request.name()) ? request.name().trim() : null);
-        user.setPasswordHash(passwordEncoder.encode(request.password()));
-        user.setStatus("ACTIVE");
-        user.setMfaEnabled(true);
-        user.setFailedLoginAttempts(0);
-        user.setCreatedAt(now);
-        user.setUpdatedAt(now);
-        userRepository.save(user);
-
-        // Provision initial TOTP factor (ACTIVE for local dev convenience; in strict prod flow, verify enrollment first)
-        String totpSecret = totpService.generateBase32Secret();
-        MfaFactorEntity factor = new MfaFactorEntity();
-        factor.setId(UUID.randomUUID());
-        factor.setUserId(userId);
-        factor.setFactorType("TOTP");
-        factor.setSecretReference(totpSecret);
-        factor.setStatus("ACTIVE");
-        factor.setVerifiedAt(now);
-        factor.setCreatedAt(now);
-        factor.setUpdatedAt(now);
-        mfaFactorRepository.save(factor);
-
-        String otpAuthUri = totpService.buildOtpAuthUri(
-                "SecureFileSharingPortal", normalizedEmail, totpSecret);
-
-        return ResponseEntity.status(HttpStatus.CREATED)
+        return ResponseEntity.status(HttpStatus.FORBIDDEN)
                 .header(CORRELATION_HEADER, traceId)
                 .body(Map.of(
-                        "id", userId,
-                        "email", normalizedEmail,
-                        "mfaEnabled", true,
-                        "totpSecret", totpSecret,
-                        "otpauthUri", otpAuthUri,
-                        "message", "Account created."));
+                        "message",
+                        "Self-registration is disabled. Accounts require an administrator invitation."));
     }
+//     public ResponseEntity<?> register(
+//             @RequestBody RegisterRequest request,
+//             @RequestHeader(value = CORRELATION_HEADER, required = false) String correlationId) {
+//         String traceId = resolveCorrelationId(correlationId);
+
+//         if (request == null
+//                 || !StringUtils.hasText(request.email())
+//                 || !StringUtils.hasText(request.password())) {
+//             return ResponseEntity.badRequest()
+//                     .header(CORRELATION_HEADER, traceId)
+//                     .body(Map.of("message", "Email and password are required."));
+//         }
+
+//         if (request.password().length() < 12) {
+//             return ResponseEntity.badRequest()
+//                     .header(CORRELATION_HEADER, traceId)
+//                     .body(Map.of("message", "Password must be at least 12 characters long."));
+//         }
+
+//         String normalizedEmail = request.email().trim().toLowerCase();
+//         if (userRepository.existsByEmailIgnoreCase(normalizedEmail)) {
+//             return ResponseEntity.status(HttpStatus.CONFLICT)
+//                     .header(CORRELATION_HEADER, traceId)
+//                     .body(Map.of("message", "An account with this email already exists."));
+//         }
+
+//         OrganizationEntity org = resolveDefaultOrganization();
+//         OffsetDateTime now = OffsetDateTime.now();
+//         UUID userId = UUID.randomUUID();
+
+//         UserEntity user = new UserEntity();
+//         user.setId(userId);
+//         user.setOrganizationId(org.getId());
+//         user.setEmail(normalizedEmail);
+//         user.setFullName(StringUtils.hasText(request.name()) ? request.name().trim() : null);
+//         user.setPasswordHash(passwordEncoder.encode(request.password()));
+//         user.setStatus("ACTIVE");
+//         user.setMfaEnabled(true);
+//         user.setFailedLoginAttempts(0);
+//         user.setCreatedAt(now);
+//         user.setUpdatedAt(now);
+//         userRepository.save(user);
+
+//         // Provision initial TOTP factor (ACTIVE for local dev convenience; in strict prod flow, verify enrollment first)
+//         String totpSecret = totpService.generateBase32Secret();
+//         MfaFactorEntity factor = new MfaFactorEntity();
+//         factor.setId(UUID.randomUUID());
+//         factor.setUserId(userId);
+//         factor.setFactorType("TOTP");
+//         factor.setSecretReference(totpSecret);
+//         factor.setStatus("ACTIVE");
+//         factor.setVerifiedAt(now);
+//         factor.setCreatedAt(now);
+//         factor.setUpdatedAt(now);
+//         mfaFactorRepository.save(factor);
+
+//         String otpAuthUri = totpService.buildOtpAuthUri(
+//                 "SecureFileSharingPortal", normalizedEmail, totpSecret);
+
+//         return ResponseEntity.status(HttpStatus.CREATED)
+//                 .header(CORRELATION_HEADER, traceId)
+//                 .body(Map.of(
+//                         "id", userId,
+//                         "email", normalizedEmail,
+//                         "mfaEnabled", true,
+//                         "totpSecret", totpSecret,
+//                         "otpauthUri", otpAuthUri,
+//                         "message", "Account created."));
+//     }
 
     @PostMapping("/login")
     @Transactional
@@ -177,6 +198,14 @@ public class AuthController {
         }
 
         if (!"ACTIVE".equals(user.getStatus()) && !"LOCKED".equals(user.getStatus())) {
+                if (user.getAccessExpiresAt() != null && !user.getAccessExpiresAt().isAfter(now)) {
+                        user.setStatus("DISABLED");
+                        user.setUpdatedAt(now);
+                        userRepository.save(user);
+                        return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                                .header(CORRELATION_HEADER, traceId)
+                                .body(Map.of("message", "External account access has expired. Contact your internal sponsor or administrator."));
+                }
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .header(CORRELATION_HEADER, traceId)
                     .body(Map.of("message", "Account is not active."));
@@ -309,7 +338,7 @@ public class AuthController {
         //                 user.getOrganizationId(),
         //                 Instant.now().plus(SESSION_TTL)));
 
-        ResponseCookie cookie = ResponseCookie.from(SESSION_COOKIE_NAME, sessionToken)
+        ResponseCookie cookie = ResponseCookie.from(SessionService.SESSION_COOKIE_NAME, sessionToken)
                 .httpOnly(true)
                 .sameSite("Lax")
                 .path("/")
@@ -365,6 +394,15 @@ public class AuthController {
                                         : u.getEmail())
                                 .orElse(session.email());
 
+                                // Inside AuthController.me(...)
+                        List<String> roles = userRoleRepository.findByUserId(session.userId()).stream()
+                                .map(ur -> roleRepository.findById(ur.getRoleId())
+                                        .map(r -> r.getCode())
+                                        .orElse(null))
+                                .filter(Objects::nonNull)
+                                .distinct()
+                                .toList();
+
                         return ResponseEntity.ok()
                                 .header(CORRELATION_HEADER, traceId)
                                 .body(Map.of(
@@ -372,7 +410,8 @@ public class AuthController {
                                         "userId", session.userId(),
                                         "username", displayName,
                                         "email", session.email(),
-                                        "organizationId", session.organizationId()));
+                                        "organizationId", session.organizationId(),
+                                        "roles", roles));
                 })
                 .orElseGet(() -> ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                         .header(CORRELATION_HEADER, traceId)

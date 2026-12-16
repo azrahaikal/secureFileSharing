@@ -41,7 +41,7 @@ public class SessionCookieFilter extends OncePerRequestFilter {
             return true;
         }
         String path = request.getRequestURI();
-        return !path.startsWith("/api/v1/documents");
+        return !(path.startsWith("/api/v1/documents") || path.startsWith("/api/v1/projects"));
     }
 
     @Override
