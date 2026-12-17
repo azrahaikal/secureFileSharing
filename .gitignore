@@ -24,3 +24,6 @@ dist/
 
 # Local untracked Spring Boot secrets
 backend/src/main/resources/application-local-secrets.properties
+
+# Password for email smtp
+backend/run-backend.sh

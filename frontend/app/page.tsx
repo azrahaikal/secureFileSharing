@@ -3,7 +3,7 @@
 import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { createCorrelationId, getApiBaseUrl } from "../services/api";
-import AdminOnboardingPanel from "../components/AdminOnboardingPanel";
+import Link from "next/link";
 
 type ActiveTab = "owned" | "shared";
 type DocumentClassification = "GENERAL" | "CONFIDENTIAL";
@@ -637,8 +637,16 @@ export default function HomePage() {
               Project-scoped workspaces and permission-driven document exchange
             </p>
           </div>
+              <div className="flex items-center gap-4">
+            {currentUser?.roles?.includes("INTERNAL_ADMIN") && (
+              <Link
+                href="/admin/onboarding"
+                className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-sm font-medium text-indigo-700 hover:bg-indigo-100"
+              >
+                Admin Console
+              </Link>
+            )}
 
-          <div className="flex items-center gap-4">
             <div className="text-right">
               <p className="text-sm font-medium text-gray-900">
                 {currentUser?.username || "Signed-in User"}
@@ -656,6 +664,7 @@ export default function HomePage() {
               Sign out
             </button>
           </div>
+
         </div>
       </header>
 
@@ -713,11 +722,8 @@ export default function HomePage() {
           </div>
         </aside>
 
-        {/* Main Content: Project-Required Upload + Drill-Down Folder Explorer */}
-        <main className="space-y-6 lg:col-span-9">
-
-              {currentUser?.roles?.includes("INTERNAL_ADMIN") && <AdminOnboardingPanel />}
-
+      {/* Main Content: Project-Required Upload + Drill-Down Folder Explorer */}
+          <main className="space-y-6 lg:col-span-9">
           <section className="rounded-xl border border-gray-200 bg-white p-6 shadow-sm">
             <div>
               <h2 className="text-base font-semibold text-gray-900">

@@ -41,6 +41,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import java.util.Objects;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import com.example.backend.users.InvitationEmailService;
 
 @RestController
 @RequestMapping("/api/v1")
@@ -61,6 +62,7 @@ public class OnboardingController {
     private final String adminBootstrapSecret;
     private final String frontendUrl;
     private final SecureRandom secureRandom = new SecureRandom();
+    private final InvitationEmailService invitationEmailService;
 
     public OnboardingController(
             OrganizationRepository organizationRepository,
@@ -73,7 +75,8 @@ public class OnboardingController {
             TotpService totpService,
             SessionService sessionService,
             @Value("${app.security.admin-bootstrap-secret:}") String adminBootstrapSecret,
-            @Value("${app.portal.frontend-url:http://localhost:3000}") String frontendUrl) {
+            @Value("${app.portal.frontend-url:http://localhost:3000}") String frontendUrl,
+            InvitationEmailService invitationEmailService) {
         this.organizationRepository = organizationRepository;
         this.userRepository = userRepository;
         this.roleRepository = roleRepository;
@@ -85,6 +88,7 @@ public class OnboardingController {
         this.sessionService = sessionService;
         this.adminBootstrapSecret = adminBootstrapSecret;
         this.frontendUrl = frontendUrl;
+        this.invitationEmailService = invitationEmailService;
     }
 
     public record BootstrapAdminRequest(
@@ -247,7 +251,7 @@ public class OnboardingController {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("message", "Authentication required."));
         }
         if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN")) {
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "Only INTERNAL_ADMIN can list internal sponsors."));
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "Only INTERNAL_ADMIN can access this resource."));
         }
 
         List<InternalSponsorDto> sponsors = userRepository.findAll().stream()
@@ -377,14 +381,31 @@ public class OnboardingController {
 
         String inviteLink = frontendUrl + "/accept-invite?token=" + rawToken;
 
+        // return ResponseEntity.status(HttpStatus.CREATED).body(Map.of(
+        //         "invitationId", invite.getId(),
+        //         "email", normalizedEmail,
+        //         "roleCode", targetRole,
+        //         "organizationId", targetOrgId,
+        //         "expiresAt", invite.getExpiresAt(),
+        //         "inviteToken", rawToken,
+        //         "inviteLink", inviteLink));
+
+        boolean emailSent = invitationEmailService.sendInvitationEmail(
+                invite.getEmail(),
+                invite.getRoleCode(),
+                inviteLink,
+                invite.getExpiresAt()
+        );
+
         return ResponseEntity.status(HttpStatus.CREATED).body(Map.of(
                 "invitationId", invite.getId(),
-                "email", normalizedEmail,
-                "roleCode", targetRole,
-                "organizationId", targetOrgId,
+                "email", invite.getEmail(),
+                "roleCode", invite.getRoleCode(),
                 "expiresAt", invite.getExpiresAt(),
                 "inviteToken", rawToken,
-                "inviteLink", inviteLink));
+                "inviteLink", inviteLink,
+                "emailSent", emailSent
+        ));
     }
 
     @GetMapping("/auth/invitations/preview")
