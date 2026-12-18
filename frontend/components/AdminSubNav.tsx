@@ -1,53 +1,86 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-
-const ADMIN_TABS = [
-  { href: "/admin/onboarding", label: "Register Org & Invite User" },
-  { href: "/admin/organizations", label: "Registered Organizations" },
-  { href: "/admin/external-accounts", label: "External Accounts" },
-];
+import { createCorrelationId, getApiBaseUrl } from "../services/api";
 
 export default function AdminSubNav() {
   const pathname = usePathname();
+  const [roles, setRoles] = useState<string[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    fetch(`${getApiBaseUrl()}/auth/me`, {
+      headers: { "X-Correlation-ID": createCorrelationId() },
+      credentials: "include",
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && Array.isArray(data?.roles)) {
+          setRoles(data.roles.map(String));
+        }
+      })
+      .catch(() => {
+        // Non-blocking
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const isAdmin = roles.includes("INTERNAL_ADMIN");
+
+  const tabs = [
+    ...(isAdmin
+      ? [
+          {
+            href: "/admin/onboarding",
+            label: "Register Org & Invite User",
+          },
+          {
+            href: "/admin/organizations",
+            label: "Registered Organizations",
+          },
+          {
+            href: "/admin/external-accounts",
+            label: "External Accounts",
+          },
+        ]
+      : []),
+    {
+      href: "/admin/approvals",
+      label: "Approvals",
+    },
+  ];
 
   return (
-    <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border-b border-gray-300 pb-4">
-      <div>
-        <h1 className="text-lg font-semibold text-gray-900">
-          Internal Admin Governance Workspace
-        </h1>
-        <p className="text-xs text-gray-500">
-          Section 13.1 lifecycle management, organizations, and onboarding.
-        </p>
-      </div>
-
-    <nav className="flex flex-wrap items-center gap-2" aria-label="Admin sections">
+    <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border-b border-gray-200 pb-4">
+      <div className="flex flex-wrap items-center gap-2">
         <Link
           href="/"
-          className="rounded-lg border border-gray-300 bg-gray-50 px-3.5 py-2 text-xs font-medium text-gray-700 hover:bg-gray-100"
+          className="rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100"
         >
           ← Back to Portal
         </Link>
-        {ADMIN_TABS.map((tab) => {
-          const active = pathname === tab.href;
+
+        {tabs.map((tab) => {
+          const isActive = pathname === tab.href || pathname.startsWith(`${tab.href}/`);
           return (
             <Link
               key={tab.href}
               href={tab.href}
-              className={`rounded-lg px-3.5 py-2 text-xs font-medium transition ${
-                active
-                  ? "bg-indigo-600 text-white"
-                  : "border border-gray-200 bg-white text-gray-700 hover:bg-gray-50"
+              className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                isActive
+                  ? "bg-gray-900 text-white"
+                  : "border border-gray-300 bg-white text-gray-700 hover:bg-gray-50"
               }`}
             >
               {tab.label}
             </Link>
           );
         })}
-      </nav>
-
+      </div>
     </div>
   );
 }

@@ -1,45 +1,39 @@
 package com.example.backend.documents;
-import com.example.backend.storage.ChunkedAesGcmService;
-import com.example.backend.storage.KeyManagementService;
-import com.example.backend.storage.LocalStorageService;
+
+import com.example.backend.accesscontrol.AccessScopeService;
+import com.example.backend.accesscontrol.DocumentShareEntity;
+import com.example.backend.accesscontrol.DocumentShareRepository;
+import com.example.backend.accesscontrol.UserRoleRepository;
 import com.example.backend.auth.SessionCookieFilter;
 import com.example.backend.auth.SessionService;
 import com.example.backend.projects.ProjectEntity;
 import com.example.backend.projects.ProjectRepository;
+import com.example.backend.storage.ChunkedAesGcmService;
+import com.example.backend.storage.KeyManagementService;
 import com.example.backend.storage.LocalStorageService;
 import jakarta.servlet.http.HttpServletRequest;
-import java.time.OffsetDateTime;
-import java.time.ZoneOffset;
-import java.util.Map;
-import java.util.UUID;
-import org.springframework.http.HttpStatus;
-import org.springframework.http.MediaType;
-import org.springframework.http.ResponseEntity;
-import org.springframework.transaction.annotation.Transactional;
-import org.springframework.web.bind.annotation.CookieValue;
-import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RequestParam;
-import org.springframework.web.bind.annotation.RestController;
-import org.springframework.web.multipart.MultipartFile;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.Arrays;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.stream.Collectors;
-import org.springframework.core.io.InputStreamResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.InvalidMediaTypeException;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
+import org.springframework.web.bind.annotation.CookieValue;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -49,8 +43,6 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
-import org.springframework.http.InvalidMediaTypeException;
-import org.springframework.web.bind.annotation.DeleteMapping;
 
 @RestController
 @RequestMapping("/api/v1/documents")
@@ -65,6 +57,9 @@ public class DocumentTransferController {
     private final ChunkedAesGcmService chunkedAesGcmService;
     private final ProjectRepository projectRepository;
     private final SessionService sessionService;
+    private final AccessScopeService accessScopeService;
+    private final DocumentShareRepository documentShareRepository;
+    private final UserRoleRepository userRoleRepository;
 
     public DocumentTransferController(
             DocumentRepository documentRepository,
@@ -73,7 +68,10 @@ public class DocumentTransferController {
             KeyManagementService keyManagementService,
             ChunkedAesGcmService chunkedAesGcmService,
             ProjectRepository projectRepository,
-            SessionService sessionService) {
+            SessionService sessionService,
+            AccessScopeService accessScopeService,
+            DocumentShareRepository documentShareRepository,
+            UserRoleRepository userRoleRepository) {
         this.documentRepository = documentRepository;
         this.versionRepository = versionRepository;
         this.storageService = storageService;
@@ -81,6 +79,9 @@ public class DocumentTransferController {
         this.chunkedAesGcmService = chunkedAesGcmService;
         this.projectRepository = projectRepository;
         this.sessionService = sessionService;
+        this.accessScopeService = accessScopeService;
+        this.documentShareRepository = documentShareRepository;
+        this.userRoleRepository = userRoleRepository;
     }
 
     public record DocumentSummaryDto(
@@ -111,21 +112,77 @@ public class DocumentTransferController {
                     .body(Map.of("message", "Authentication required."));
         }
 
-        // 1. Documents owned by the currently authenticated user
+        Map<UUID, DocumentSummaryDto> merged = new LinkedHashMap<>();
+
+        // 1. Owned documents
         List<DocumentEntity> ownedDocs =
                 documentRepository.findAllByOwnerUserIdOrderByCreatedAtDesc(session.userId());
+        for (DocumentEntity doc : ownedDocs) {
+            merged.put(doc.getId(), toSummaryDto(doc, false, "OWNER"));
+        }
 
-        List<DocumentSummaryDto> result = ownedDocs.stream()
-                .map(doc -> toSummaryDto(doc, false, "OWNER"))
-                .collect(Collectors.toList());
+        // 2. Active, non-expired shared documents (DOCUMENT, FOLDER, or PROJECT scope)
+        OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
+        List<DocumentShareEntity> activeShares =
+                documentShareRepository.findActiveSharesForUser(session.userId(), now);
 
-        // NOTE: Once DocumentShareRepository is injected, also append active, approved,
-        // non-expired shares where targetUserId == session.userId() (or targetOrgId == session.organizationId())
-        // with sharedWithCurrentUser = true and the granted permission (e.g., "VIEW_DOWNLOAD").
+        if (!activeShares.isEmpty()) {
+            List<DocumentEntity> allDocs = documentRepository.findAllByOrderByCreatedAtDesc();
+            for (DocumentEntity doc : allDocs) {
+                if (merged.containsKey(doc.getId())) {
+                    continue;
+                }
+                if (!"AVAILABLE".equalsIgnoreCase(doc.getStatus())) {
+                    continue;
+                }
+                String matchedPermission = findMatchingSharePermission(doc, activeShares);
+                if (matchedPermission != null) {
+                    merged.put(doc.getId(), toSummaryDto(doc, true, matchedPermission));
+                }
+            }
+        }
+
+        List<DocumentSummaryDto> result = merged.values().stream()
+                .sorted(Comparator.comparing(DocumentSummaryDto::createdAt,
+                        Comparator.nullsLast(Comparator.reverseOrder())))
+                .toList();
 
         return ResponseEntity.ok()
                 .header(CORRELATION_HEADER, traceId)
                 .body(result);
+    }
+
+    private String findMatchingSharePermission(DocumentEntity doc, List<DocumentShareEntity> shares) {
+        String docPath = normalizePath(doc.getRelativePath());
+        for (DocumentShareEntity share : shares) {
+            String scope = share.getScopeType();
+            if ("DOCUMENT".equals(scope) && doc.getId().equals(share.getDocumentId())) {
+                return share.getPermission();
+            }
+            if ("PROJECT".equals(scope)
+                    && doc.getProjectId() != null
+                    && doc.getProjectId().equals(share.getProjectId())) {
+                return share.getPermission();
+            }
+            if ("FOLDER".equals(scope)
+                    && doc.getProjectId() != null
+                    && doc.getProjectId().equals(share.getProjectId())
+                    && StringUtils.hasText(share.getFolderPath())
+                    && StringUtils.hasText(docPath)) {
+                String folder = normalizePath(share.getFolderPath());
+                if (docPath.equals(folder) || docPath.startsWith(folder + "/")) {
+                    return share.getPermission();
+                }
+            }
+        }
+        return null;
+    }
+
+    private String normalizePath(String raw) {
+        if (!StringUtils.hasText(raw)) {
+            return "";
+        }
+        return raw.trim().replace("\\", "/").replaceAll("^/+|/+$", "");
     }
 
     private DocumentSummaryDto toSummaryDto(
@@ -153,8 +210,17 @@ public class DocumentTransferController {
     public ResponseEntity<?> uploadDocument(
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "title", required = false) String title,
-            @RequestHeader(value = CORRELATION_HEADER, required = false) String correlationId) {
+            @RequestHeader(value = CORRELATION_HEADER, required = false) String correlationId,
+            @CookieValue(name = SessionService.SESSION_COOKIE_NAME, required = false) String sessionCookie,
+            HttpServletRequest request) {
         String traceId = resolveCorrelationId(correlationId);
+
+        SessionService.AuthenticatedSession session = resolveSession(request, sessionCookie);
+        if (session == null) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .header(CORRELATION_HEADER, traceId)
+                    .body(Map.of("message", "Authentication required."));
+        }
 
         if (file == null || file.isEmpty()) {
             return ResponseEntity.badRequest()
@@ -172,7 +238,7 @@ public class DocumentTransferController {
         UUID versionId = UUID.randomUUID();
         int versionNo = 1;
         String storageKey = docId + "/" + versionId;
-        OffsetDateTime now = OffsetDateTime.now();
+        OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
 
         String versionContextAad = buildVersionContextAad(docId, versionId, versionNo);
         byte[] aadBytes = versionContextAad.getBytes(StandardCharsets.UTF_8);
@@ -198,11 +264,14 @@ public class DocumentTransferController {
             Arrays.fill(dek, (byte) 0);
         }
 
+        boolean isExternalUploader = isExternalUser(session.userId());
+
         DocumentEntity doc = new DocumentEntity();
         doc.setId(docId);
+        doc.setOwnerUserId(session.userId());
         doc.setOriginalFilename(cleanFilename);
         doc.setTitle(resolvedTitle);
-        doc.setStatus("AVAILABLE");
+        doc.setStatus(isExternalUploader ? "PENDING_APPROVAL" : "AVAILABLE");
         doc.setCurrentVersionId(versionId);
         doc.setCreatedAt(now);
         doc.setUpdatedAt(now);
@@ -228,6 +297,10 @@ public class DocumentTransferController {
         version.setEncryptionStatus("ACTIVE");
         version.setCreatedAt(now);
         versionRepository.save(version);
+
+        if (isExternalUploader) {
+            accessScopeService.createInboundUploadApproval(docId, session.userId(), doc.getClassification());
+        }
 
         DocumentSummaryDto body = new DocumentSummaryDto(
                 doc.getId(),
@@ -272,10 +345,15 @@ public class DocumentTransferController {
 
         boolean isOwner = doc.getOwnerUserId() != null
                 && doc.getOwnerUserId().equals(session.userId());
-        boolean hasActiveShare = false; // Replace with DocumentShareRepository check once sharing is wired
+        boolean canAccess = accessScopeService.canAccessDocument(session.userId(), id);
 
-        if (!isOwner && !hasActiveShare) {
-            // Deny-by-default: return 404 or 403 without leaking cross-user/tenant existence
+        if (!canAccess) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .header(CORRELATION_HEADER, traceId)
+                    .build();
+        }
+
+        if (!isOwner && !"AVAILABLE".equalsIgnoreCase(doc.getStatus())) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .header(CORRELATION_HEADER, traceId)
                     .build();
@@ -293,7 +371,6 @@ public class DocumentTransferController {
         String safeFilename = doc.getOriginalFilename().replace("\"", "_");
         MediaType mediaType = resolveSafeMediaType(version.getMimeType());
 
-        // Backward-compatible path for any legacy V3 unencrypted rows
         if (version.getWrappedDek() == null) {
             StreamingResponseBody legacyBody = outputStream -> {
                 Resource resource = storageService.loadAsResource(version.getStorageKey());
@@ -339,38 +416,6 @@ public class DocumentTransferController {
                 .body(streamBody);
     }
 
-    private MediaType resolveSafeMediaType(String mimeType) {
-        if (!StringUtils.hasText(mimeType)) {
-            return MediaType.APPLICATION_OCTET_STREAM;
-        }
-        try {
-            return MediaType.parseMediaType(mimeType.trim());
-        } catch (InvalidMediaTypeException ex) {
-            return MediaType.APPLICATION_OCTET_STREAM;
-        }
-    }
-
-    private String buildVersionContextAad(UUID docId, UUID versionId, int versionNo) {
-        return "doc:" + docId + "|ver:" + versionId + "|no:" + versionNo;
-    }
-
-    private String toAadJson(UUID docId, UUID versionId, int versionNo) {
-        return "{\"documentId\":\"" + docId + "\",\"versionId\":\"" + versionId + "\",\"versionNo\":" + versionNo + "}";
-    }
-
-    private String resolveCorrelationId(String incoming) {
-        return StringUtils.hasText(incoming) ? incoming.trim() : UUID.randomUUID().toString();
-    }
-
-    private SessionService.AuthenticatedSession resolveSession(
-            HttpServletRequest request, String sessionCookie) {
-        Object attr = request.getAttribute(SessionCookieFilter.SESSION_ATTR);
-        if (attr instanceof SessionService.AuthenticatedSession session) {
-            return session;
-        }
-        return sessionService.findValidSession(sessionCookie).orElse(null);
-    }
-
     @PostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @Transactional
     public ResponseEntity<?> uploadProjectDocument(
@@ -397,13 +442,17 @@ public class DocumentTransferController {
                     .body(Map.of("message", "Uploaded file must not be empty."));
         }
 
-        ProjectEntity project = projectRepository
-                .findByIdAndOrganizationId(projectId, session.organizationId())
-                .orElse(null);
+        if (!accessScopeService.canAccessProject(session.userId(), projectId)) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .header(CORRELATION_HEADER, traceId)
+                    .body(Map.of("message", "Project not found or access denied."));
+        }
+
+        ProjectEntity project = projectRepository.findById(projectId).orElse(null);
         if (project == null) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .header(CORRELATION_HEADER, traceId)
-                    .body(Map.of("message", "Project not found in your organization."));
+                    .body(Map.of("message", "Project not found."));
         }
 
         String normalizedClassification = "CONFIDENTIAL".equalsIgnoreCase(classification)
@@ -452,6 +501,8 @@ public class DocumentTransferController {
             Arrays.fill(dek, (byte) 0);
         }
 
+        boolean isExternalUploader = isExternalUser(session.userId());
+
         DocumentEntity doc = new DocumentEntity();
         doc.setId(docId);
         doc.setProjectId(project.getId());
@@ -461,8 +512,8 @@ public class DocumentTransferController {
         doc.setClassification(normalizedClassification);
         doc.setRequiredApprovals(enforcedApprovals);
         doc.setTitle(cleanFilename);
-        doc.setStatus("AVAILABLE");
-        doc.setCurrentVersionId(null); // Set after document_versions row is inserted
+        doc.setStatus(isExternalUploader ? "PENDING_APPROVAL" : "AVAILABLE");
+        doc.setCurrentVersionId(null);
         doc.setCreatedAt(now);
         doc.setUpdatedAt(now);
         documentRepository.saveAndFlush(doc);
@@ -492,6 +543,10 @@ public class DocumentTransferController {
         doc.setUpdatedAt(OffsetDateTime.now(ZoneOffset.UTC));
         documentRepository.save(doc);
 
+        if (isExternalUploader) {
+            accessScopeService.createInboundUploadApproval(docId, session.userId(), normalizedClassification);
+        }
+
         return ResponseEntity.status(HttpStatus.CREATED)
                 .header(CORRELATION_HEADER, traceId)
                 .body(Map.of(
@@ -506,7 +561,7 @@ public class DocumentTransferController {
                         "size", version.getSizeBytes(),
                         "createdAt", doc.getCreatedAt()));
     }
-    
+
     @DeleteMapping("/{id}")
     @Transactional
     public ResponseEntity<?> deleteDocument(
@@ -536,7 +591,6 @@ public class DocumentTransferController {
                     .body(Map.of("message", "Only the document owner can delete this file."));
         }
 
-        // Clear current_version_id first so FK fk_documents_current_version allows deleting versions
         doc.setCurrentVersionId(null);
         documentRepository.saveAndFlush(doc);
 
@@ -549,4 +603,40 @@ public class DocumentTransferController {
                 .build();
     }
 
+    private boolean isExternalUser(UUID userId) {
+        return userRoleRepository.userHasRole(userId, "CUSTOMER")
+                || userRoleRepository.userHasRole(userId, "VENDOR");
+    }
+
+    private MediaType resolveSafeMediaType(String mimeType) {
+        if (!StringUtils.hasText(mimeType)) {
+            return MediaType.APPLICATION_OCTET_STREAM;
+        }
+        try {
+            return MediaType.parseMediaType(mimeType.trim());
+        } catch (InvalidMediaTypeException ex) {
+            return MediaType.APPLICATION_OCTET_STREAM;
+        }
+    }
+
+    private String buildVersionContextAad(UUID docId, UUID versionId, int versionNo) {
+        return "doc:" + docId + "|ver:" + versionId + "|no:" + versionNo;
+    }
+
+    private String toAadJson(UUID docId, UUID versionId, int versionNo) {
+        return "{\"documentId\":\"" + docId + "\",\"versionId\":\"" + versionId + "\",\"versionNo\":" + versionNo + "}";
+    }
+
+    private String resolveCorrelationId(String incoming) {
+        return StringUtils.hasText(incoming) ? incoming.trim() : UUID.randomUUID().toString();
+    }
+
+    private SessionService.AuthenticatedSession resolveSession(
+            HttpServletRequest request, String sessionCookie) {
+        Object attr = request.getAttribute(SessionCookieFilter.SESSION_ATTR);
+        if (attr instanceof SessionService.AuthenticatedSession session) {
+            return session;
+        }
+        return sessionService.findValidSession(sessionCookie).orElse(null);
+    }
 }

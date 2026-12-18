@@ -1,8 +1,10 @@
 package com.example.backend.projects;
 
+import com.example.backend.accesscontrol.AccessScopeService;
 import com.example.backend.auth.SessionService;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -23,12 +25,15 @@ public class ProjectController {
 
     private final ProjectRepository projectRepository;
     private final SessionService sessionService;
+    private final AccessScopeService accessScopeService;
 
     public ProjectController(
             ProjectRepository projectRepository,
-            SessionService sessionService) {
+            SessionService sessionService,
+            AccessScopeService accessScopeService) {
         this.projectRepository = projectRepository;
         this.sessionService = sessionService;
+        this.accessScopeService = accessScopeService;
     }
 
     public record CreateProjectRequest(String name) {}
@@ -63,9 +68,11 @@ public class ProjectController {
         }
 
         SessionService.AuthenticatedSession session = sessionOpt.get();
-        List<ProjectResponse> projects = projectRepository
-                .findByOrganizationIdOrderByCreatedAtDesc(session.organizationId())
-                .stream()
+        List<UUID> accessibleIds = accessScopeService.listAccessibleProjectIds(session.userId());
+
+        List<ProjectResponse> projects = projectRepository.findAllById(accessibleIds).stream()
+                .sorted(Comparator.comparing(ProjectEntity::getCreatedAt,
+                        Comparator.nullsLast(Comparator.reverseOrder())))
                 .map(ProjectResponse::fromEntity)
                 .toList();
 
@@ -84,11 +91,15 @@ public class ProjectController {
         }
 
         SessionService.AuthenticatedSession session = sessionOpt.get();
-        return projectRepository
-                .findByIdAndOrganizationId(projectId, session.organizationId())
+        if (!accessScopeService.canAccessProject(session.userId(), projectId)) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("message", "Project not found or access denied."));
+        }
+
+        return projectRepository.findById(projectId)
                 .<ResponseEntity<?>>map(entity -> ResponseEntity.ok(ProjectResponse.fromEntity(entity)))
                 .orElseGet(() -> ResponseEntity.status(HttpStatus.NOT_FOUND)
-                        .body(Map.of("message", "Project not found in your organization.")));
+                        .body(Map.of("message", "Project not found.")));
     }
 
     @PostMapping

@@ -2,8 +2,9 @@
 
 import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { createCorrelationId, getApiBaseUrl } from "../services/api";
 import Link from "next/link";
+import { createCorrelationId, getApiBaseUrl } from "../services/api";
+import { ShareModal, type ShareScope } from "@/components/ShareModal";
 
 type ActiveTab = "owned" | "shared";
 type DocumentClassification = "GENERAL" | "CONFIDENTIAL";
@@ -145,6 +146,14 @@ export default function HomePage() {
   const [loading, setLoading] = useState(true);
   const [authorized, setAuthorized] = useState(false);
 
+  const [shareTarget, setShareTarget] = useState<{
+    scopeType: ShareScope;
+    projectId?: string;
+    folderPath?: string;
+    documentId?: string;
+    targetLabel: string;
+  } | null>(null);
+
   const loadWorkspace = useCallback(async () => {
     setError(null);
     try {
@@ -161,15 +170,15 @@ export default function HomePage() {
       }
 
       if (meResponse.ok) {
-      const meData = await meResponse.json();
-      setCurrentUser({
-        userId: String(meData.userId ?? ""),
-        username: String(meData.username || meData.email || "User"),
-        email: String(meData.email ?? ""),
-        organizationId: meData.organizationId ? String(meData.organizationId) : undefined,
-        roles: Array.isArray(meData.roles) ? meData.roles.map(String) : [],
-      });
-    }
+        const meData = await meResponse.json();
+        setCurrentUser({
+          userId: String(meData.userId ?? ""),
+          username: String(meData.username || meData.email || "User"),
+          email: String(meData.email ?? ""),
+          organizationId: meData.organizationId ? String(meData.organizationId) : undefined,
+          roles: Array.isArray(meData.roles) ? meData.roles.map(String) : [],
+        });
+      }
 
       const [projectsResponse, docsResponse] = await Promise.all([
         fetch(`${getApiBaseUrl()}/projects`, {
@@ -624,6 +633,9 @@ export default function HomePage() {
   const activePolicy = CLASSIFICATION_POLICY[classification];
   const hasProjects = projects.length > 0;
   const totalExplorerRows = subfolders.length + directFiles.length;
+  const canApprove =
+    currentUser?.roles?.includes("APPROVER") ||
+    currentUser?.roles?.includes("INTERNAL_ADMIN");
 
   return (
     <div className="min-h-screen bg-gray-50 text-gray-900">
@@ -637,15 +649,22 @@ export default function HomePage() {
               Project-scoped workspaces and permission-driven document exchange
             </p>
           </div>
-              <div className="flex items-center gap-4">
-            {currentUser?.roles?.includes("INTERNAL_ADMIN") && (
-              <Link
-                href="/admin/onboarding"
-                className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-sm font-medium text-indigo-700 hover:bg-indigo-100"
-              >
-                Admin Console
-              </Link>
-            )}
+          <div className="flex items-center gap-4">
+            {currentUser?.roles?.includes("INTERNAL_ADMIN") ? (
+            <Link
+              href="/admin/onboarding"
+              className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-sm font-medium text-indigo-700 hover:bg-indigo-100"
+            >
+              Admin Console
+            </Link>
+              ) : currentUser?.roles?.includes("APPROVER") ? (
+                <Link
+                  href="/admin/approvals"
+                  className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-sm font-medium text-blue-700 hover:bg-blue-100"
+                >
+                  Approvals
+                </Link>
+              ) : null}
 
             <div className="text-right">
               <p className="text-sm font-medium text-gray-900">
@@ -664,7 +683,6 @@ export default function HomePage() {
               Sign out
             </button>
           </div>
-
         </div>
       </header>
 
@@ -722,8 +740,8 @@ export default function HomePage() {
           </div>
         </aside>
 
-      {/* Main Content: Project-Required Upload + Drill-Down Folder Explorer */}
-          <main className="space-y-6 lg:col-span-9">
+        {/* Main Content: Project-Required Upload + Drill-Down Folder Explorer */}
+        <main className="space-y-6 lg:col-span-9">
           <section className="rounded-xl border border-gray-200 bg-white p-6 shadow-sm">
             <div>
               <h2 className="text-base font-semibold text-gray-900">
@@ -908,13 +926,31 @@ export default function HomePage() {
                 </button>
               </div>
 
-              <button
-                type="button"
-                onClick={() => void loadWorkspace()}
-                className="mb-2 rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50"
-              >
-                Refresh
-              </button>
+              <div className="mb-2 flex items-center gap-2">
+                {activeProject && activeTab === "owned" && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setShareTarget({
+                        scopeType: "PROJECT",
+                        projectId: activeProject.id,
+                        targetLabel: `${activeProject.name} (entire project)`,
+                      })
+                    }
+                    className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100"
+                  >
+                    Share Project
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => void loadWorkspace()}
+                  className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50"
+                >
+                  Refresh
+                </button>
+              </div>
             </div>
 
             <div className="p-6">
@@ -1055,14 +1091,30 @@ export default function HomePage() {
                                       Open
                                     </button>
                                     {activeTab === "owned" && (
-                                      <button
-                                        type="button"
-                                        disabled={isDeletingFolder}
-                                        onClick={() => void handleDeleteFolder(folder)}
-                                        className="rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100 disabled:opacity-50"
-                                      >
-                                        {isDeletingFolder ? "Deleting..." : "Delete"}
-                                      </button>
+                                      <>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setShareTarget({
+                                              scopeType: "FOLDER",
+                                              projectId: activeProject.id,
+                                              folderPath: folder.fullPath,
+                                              targetLabel: `${folder.fullPath} (folder, ${folder.fileCount} file${folder.fileCount === 1 ? "" : "s"})`,
+                                            })
+                                          }
+                                          className="rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100"
+                                        >
+                                          Share
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={isDeletingFolder}
+                                          onClick={() => void handleDeleteFolder(folder)}
+                                          className="rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100 disabled:opacity-50"
+                                        >
+                                          {isDeletingFolder ? "Deleting..." : "Delete"}
+                                        </button>
+                                      </>
                                     )}
                                   </div>
                                 </td>
@@ -1124,9 +1176,12 @@ export default function HomePage() {
                                         <button
                                           type="button"
                                           onClick={() =>
-                                            setStatusMessage(
-                                              `Share workflow for "${itemName}" (${docClass}) will route for approval before sharing.`
-                                            )
+                                            setShareTarget({
+                                              scopeType: "DOCUMENT",
+                                              projectId: doc.projectId || activeProject.id,
+                                              documentId: doc.id,
+                                              targetLabel: `${itemName} (${docClass})`,
+                                            })
                                           }
                                           className="rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100"
                                         >
@@ -1214,6 +1269,26 @@ export default function HomePage() {
             </form>
           </div>
         </div>
+      )}
+
+      {/* Share Modal (PROJECT / FOLDER / DOCUMENT) */}
+      {shareTarget && (
+        <ShareModal
+          isOpen={true}
+          onClose={() => setShareTarget(null)}
+          scopeType={shareTarget.scopeType}
+          projectId={shareTarget.projectId}
+          folderPath={shareTarget.folderPath}
+          documentId={shareTarget.documentId}
+          targetLabel={shareTarget.targetLabel}
+          onSuccess={() => {
+            setStatusMessage(
+              `Share request for "${shareTarget.targetLabel}" submitted for approval.`
+            );
+            setShareTarget(null);
+            void loadWorkspace();
+          }}
+        />
       )}
     </div>
   );
