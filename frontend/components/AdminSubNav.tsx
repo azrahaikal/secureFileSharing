@@ -43,8 +43,8 @@ export default function AdminSubNav() {
             label: "Registered Organizations",
           },
           {
-            href: "/admin/external-accounts",
-            label: "External Accounts",
+            href: "/admin/accounts",
+            label: "Registered Accounts",
           },
         ]
       : []),

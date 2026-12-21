@@ -142,6 +142,8 @@ export default function AdminApprovalsPage() {
                     <p className="text-xs text-gray-500">
                       Requested by {item.requesterEmail} ·{" "}
                       {new Date(item.createdAt).toLocaleString()}
+                      <br/>
+                      Addressed to {item.targetEmail || "N/A"} {" "}
                     </p>
                   </div>
                   <div className="text-right text-xs text-gray-600">
@@ -158,15 +160,15 @@ export default function AdminApprovalsPage() {
                   </p>
                 )}
 
-                <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+                <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center">
                   <input
-                    type="text"
-                    placeholder="Optional reviewer comment..."
-                    value={comments[item.id] || ""}
-                    onChange={(e) =>
-                      setComments((prev) => ({ ...prev, [item.id]: e.target.value }))
-                    }
-                    className="flex-1 rounded-lg border border-gray-300 px-3 py-1.5 text-xs focus:border-blue-600 focus:outline-none"
+                  type="text"
+                  placeholder="Optional reviewer comment..."
+                  value={comments[item.id] || ""}
+                  onChange={(e) =>
+                  setComments((prev) => ({ ...prev, [item.id]: e.target.value }))
+                  }
+                  className="flex-1 rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
                   />
                   <div className="flex gap-2">
                     <button

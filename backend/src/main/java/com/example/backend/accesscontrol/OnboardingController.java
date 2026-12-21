@@ -42,6 +42,9 @@ import java.util.Objects;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import com.example.backend.users.InvitationEmailService;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.ArrayList;
 
 @RestController
 @RequestMapping("/api/v1")
@@ -698,13 +701,134 @@ public class OnboardingController {
         target.setUpdatedAt(now);
         userRepository.save(target);
 
-        return ResponseEntity.ok(Map.of(
-                "userId", target.getId(),
-                "email", target.getEmail(),
-                "status", target.getStatus(),
-                "accessExpiresAt", target.getAccessExpiresAt(),
-                "reviewDueAt", target.getReviewDueAt()));
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("userId", target.getId());
+        body.put("email", target.getEmail());
+        body.put("status", target.getStatus());
+        body.put("accessExpiresAt", target.getAccessExpiresAt());
+        body.put("reviewDueAt", target.getReviewDueAt());
+        return ResponseEntity.ok(body);
     }
+
+        @PatchMapping("/users/internal/{userId}/lifecycle")
+        @Transactional
+        public ResponseEntity<?> updateInternalLifecycle(
+                @PathVariable UUID userId,
+                @RequestBody UpdateExternalLifecycleRequest req,
+                @CookieValue(name = SessionService.SESSION_COOKIE_NAME, required = false) String sessionCookie,
+                HttpServletRequest request) {
+        SessionService.AuthenticatedSession session = resolveSession(request, sessionCookie);
+        if (session == null) {
+                return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                        .body(Map.of("message", "Authentication required."));
+        }
+        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN")) {
+                return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                        .body(Map.of("message", "Only INTERNAL_ADMIN can update internal accounts."));
+        }
+
+        UserEntity target = userRepository.findById(userId).orElse(null);
+        if (target == null) {
+                return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                        .body(Map.of("message", "User not found."));
+        }
+
+        String role = resolvePrimaryRole(target.getId());
+        if ("CUSTOMER".equals(role) || "VENDOR".equals(role)) {
+                return ResponseEntity.badRequest()
+                        .body(Map.of("message", "Target user is an external account; use /users/external/{userId}/lifecycle."));
+        }
+
+        if (!StringUtils.hasText(req.status())) {
+                return ResponseEntity.badRequest()
+                        .body(Map.of("message", "Status is required."));
+        }
+
+        String nextStatus = req.status().trim().toUpperCase();
+        if (!"ACTIVE".equals(nextStatus)
+                && !"DISABLED".equals(nextStatus)
+                && !"SUSPENDED".equals(nextStatus)) {
+                return ResponseEntity.badRequest()
+                        .body(Map.of("message", "Invalid status: " + nextStatus));
+        }
+
+        if (!"ACTIVE".equals(nextStatus) && session.userId().equals(userId)) {
+                return ResponseEntity.badRequest()
+                        .body(Map.of("message", "You cannot disable or suspend your own account."));
+        }
+
+        OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
+        target.setStatus(nextStatus);
+        target.setUpdatedAt(now);
+        userRepository.save(target);
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("userId", target.getId());
+        body.put("email", target.getEmail());
+        body.put("status", target.getStatus());
+        body.put("accessExpiresAt", target.getAccessExpiresAt());
+        body.put("reviewDueAt", target.getReviewDueAt());
+        return ResponseEntity.ok(body);
+        }
+
+        @GetMapping("/users/accounts")
+        public ResponseEntity<?> listRegisteredAccounts(
+                @RequestParam(name = "scope", defaultValue = "ALL") String scope,
+                @CookieValue(name = SessionService.SESSION_COOKIE_NAME, required = false) String sessionCookie,
+                HttpServletRequest request) {
+        SessionService.AuthenticatedSession session = resolveSession(request, sessionCookie);
+        if (session == null) {
+                return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                        .body(Map.of("message", "Authentication required."));
+        }
+        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN")) {
+                return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                        .body(Map.of("message", "Only INTERNAL_ADMIN can view registered accounts."));
+        }
+
+        String normalizedScope = scope.trim().toUpperCase();
+        List<UserEntity> allUsers = userRepository.findAll();
+
+        // Map org IDs -> name so each row shows organizationName
+        Map<UUID, String> orgNames = new LinkedHashMap<>();
+        organizationRepository.findAll().forEach(org -> orgNames.put(org.getId(), org.getName()));
+
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (UserEntity user : allUsers) {
+                String role = resolvePrimaryRole(user.getId());
+                boolean isExternal = "CUSTOMER".equals(role) || "VENDOR".equals(role);
+
+                if ("EXTERNAL".equals(normalizedScope) && !isExternal) continue;
+                if ("INTERNAL".equals(normalizedScope) && isExternal) continue;
+
+                String sponsorLabel = null;
+                if (isExternal && user.getSponsorUserId() != null) {
+                sponsorLabel = userRepository.findById(user.getSponsorUserId())
+                        .map(s -> s.getFullName() != null && !s.getFullName().isBlank()
+                                ? s.getFullName() + " (" + s.getEmail() + ")"
+                                : s.getEmail())
+                        .orElse(null);
+                }
+
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("userId", user.getId());
+                item.put("email", user.getEmail());
+                item.put("fullName", user.getFullName());
+                item.put("accountType", isExternal ? "EXTERNAL" : "INTERNAL");
+                item.put("roleCode", role);
+                item.put("organizationId", user.getOrganizationId());
+                item.put("organizationName", orgNames.getOrDefault(user.getOrganizationId(), "Unknown"));
+                item.put("status", user.getStatus());
+                item.put("sponsorUserId", user.getSponsorUserId());
+                item.put("sponsorLabel", sponsorLabel);
+                item.put("accessExpiresAt", user.getAccessExpiresAt());
+                item.put("reviewDueAt", user.getReviewDueAt());
+                item.put("createdAt", user.getCreatedAt());
+                result.add(item);
+        }
+
+        return ResponseEntity.ok(result);
+        }
 
     private String resolvePrimaryRole(UUID userId) {
         return userRoleRepository.findByUserId(userId).stream()
