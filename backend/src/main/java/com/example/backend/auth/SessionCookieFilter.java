@@ -25,7 +25,7 @@ public class SessionCookieFilter extends OncePerRequestFilter {
     private static final String CORRELATION_HEADER = "X-Correlation-ID";
     public static final String SESSION_ATTR = "AUTHENTICATED_SESSION";
     private static final List<String> ALLOWED_ORIGINS = List.of(
-        "http://10.13.1.76:3000",
+        "http://10.13.1.117:3000",
         "http://localhost:3000"
     );
 

@@ -240,12 +240,7 @@ function LoginForm() {
 
         <p className="mt-6 text-center text-sm text-gray-600">
           Need an account?{" "}
-          <Link
-            href="/register"
-            className="font-medium text-blue-600 hover:underline"
-          >
-            Create one
-          </Link>
+          <u>Contact administrator to create one.</u>
         </p>
       </div>
     </main>
