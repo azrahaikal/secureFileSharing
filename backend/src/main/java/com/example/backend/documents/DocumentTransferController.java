@@ -3,7 +3,11 @@ package com.example.backend.documents;
 import com.example.backend.accesscontrol.AccessScopeService;
 import com.example.backend.accesscontrol.DocumentShareEntity;
 import com.example.backend.accesscontrol.DocumentShareRepository;
+import com.example.backend.accesscontrol.RoleEntity;
+import com.example.backend.accesscontrol.RoleRepository;
+import com.example.backend.accesscontrol.UserRoleEntity;
 import com.example.backend.accesscontrol.UserRoleRepository;
+import com.example.backend.audit.AuditLogService;
 import com.example.backend.auth.SessionCookieFilter;
 import com.example.backend.auth.SessionService;
 import com.example.backend.projects.ProjectEntity;
@@ -23,6 +27,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import org.springframework.core.io.Resource;
 import org.springframework.http.HttpHeaders;
@@ -60,6 +65,8 @@ public class DocumentTransferController {
     private final AccessScopeService accessScopeService;
     private final DocumentShareRepository documentShareRepository;
     private final UserRoleRepository userRoleRepository;
+    private final RoleRepository roleRepository;
+    private final AuditLogService auditLogService;
 
     public DocumentTransferController(
             DocumentRepository documentRepository,
@@ -71,7 +78,9 @@ public class DocumentTransferController {
             SessionService sessionService,
             AccessScopeService accessScopeService,
             DocumentShareRepository documentShareRepository,
-            UserRoleRepository userRoleRepository) {
+            UserRoleRepository userRoleRepository,
+            RoleRepository roleRepository,
+            AuditLogService auditLogService) {
         this.documentRepository = documentRepository;
         this.versionRepository = versionRepository;
         this.storageService = storageService;
@@ -82,6 +91,8 @@ public class DocumentTransferController {
         this.accessScopeService = accessScopeService;
         this.documentShareRepository = documentShareRepository;
         this.userRoleRepository = userRoleRepository;
+        this.roleRepository = roleRepository;
+        this.auditLogService = auditLogService;
     }
 
     public record DocumentSummaryDto(
@@ -222,7 +233,20 @@ public class DocumentTransferController {
                     .body(Map.of("message", "Authentication required."));
         }
 
+        List<String> actorRoles = rolesForUser(session.userId());
+
         if (file == null || file.isEmpty()) {
+            auditLogService.record(
+                    session.userId(),
+                    session.email(),
+                    actorRoles,
+                    request,
+                    "DOCUMENT_UPLOADED",
+                    "FAILED",
+                    "FILE",
+                    null,
+                    traceId,
+                    "Uploaded file must not be empty");
             return ResponseEntity.badRequest()
                     .header(CORRELATION_HEADER, traceId)
                     .body(Map.of("message", "Uploaded file must not be empty"));
@@ -257,6 +281,17 @@ public class DocumentTransferController {
             }
             wrapped = keyManagementService.wrapDek(dek, aadBytes);
         } catch (IOException ex) {
+            auditLogService.record(
+                    session.userId(),
+                    session.email(),
+                    actorRoles,
+                    request,
+                    "DOCUMENT_UPLOADED",
+                    "FAILED",
+                    "FILE",
+                    docId.toString(),
+                    traceId,
+                    "Failed to encrypt and store file=" + cleanFilename);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                     .header(CORRELATION_HEADER, traceId)
                     .body(Map.of("message", "Failed to encrypt and store uploaded file"));
@@ -302,6 +337,18 @@ public class DocumentTransferController {
             accessScopeService.createInboundUploadApproval(docId, session.userId(), doc.getClassification());
         }
 
+        auditLogService.record(
+                session.userId(),
+                session.email(),
+                actorRoles,
+                request,
+                "DOCUMENT_UPLOADED",
+                "SUCCESS",
+                "FILE",
+                doc.getId().toString(),
+                traceId,
+                "fileName=" + cleanFilename + ", status=" + doc.getStatus() + ", sizeBytes=" + version.getSizeBytes());
+
         DocumentSummaryDto body = new DocumentSummaryDto(
                 doc.getId(),
                 doc.getProjectId(),
@@ -336,8 +383,21 @@ public class DocumentTransferController {
                     .build();
         }
 
+        List<String> actorRoles = rolesForUser(session.userId());
+
         DocumentEntity doc = documentRepository.findById(id).orElse(null);
         if (doc == null) {
+            auditLogService.record(
+                    session.userId(),
+                    session.email(),
+                    actorRoles,
+                    request,
+                    "FILE_DOWNLOADED",
+                    "FAILED",
+                    "FILE",
+                    id.toString(),
+                    traceId,
+                    "Document not found");
             return ResponseEntity.notFound()
                     .header(CORRELATION_HEADER, traceId)
                     .build();
@@ -348,12 +408,34 @@ public class DocumentTransferController {
         boolean canAccess = accessScopeService.canAccessDocument(session.userId(), id);
 
         if (!canAccess) {
+            auditLogService.record(
+                    session.userId(),
+                    session.email(),
+                    actorRoles,
+                    request,
+                    "FILE_DOWNLOADED",
+                    "FAILED",
+                    "FILE",
+                    doc.getId().toString(),
+                    traceId,
+                    "Forbidden download for fileName=" + doc.getOriginalFilename());
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .header(CORRELATION_HEADER, traceId)
                     .build();
         }
 
         if (!isOwner && !"AVAILABLE".equalsIgnoreCase(doc.getStatus())) {
+            auditLogService.record(
+                    session.userId(),
+                    session.email(),
+                    actorRoles,
+                    request,
+                    "FILE_DOWNLOADED",
+                    "FAILED",
+                    "FILE",
+                    doc.getId().toString(),
+                    traceId,
+                    "Blocked download; status=" + doc.getStatus());
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .header(CORRELATION_HEADER, traceId)
                     .build();
@@ -363,10 +445,33 @@ public class DocumentTransferController {
                 .findTopByDocumentIdOrderByVersionNoDesc(doc.getId())
                 .orElse(null);
         if (version == null) {
+            auditLogService.record(
+                    session.userId(),
+                    session.email(),
+                    actorRoles,
+                    request,
+                    "FILE_DOWNLOADED",
+                    "FAILED",
+                    "FILE",
+                    doc.getId().toString(),
+                    traceId,
+                    "No version found for fileName=" + doc.getOriginalFilename());
             return ResponseEntity.notFound()
                     .header(CORRELATION_HEADER, traceId)
                     .build();
         }
+
+        auditLogService.record(
+                session.userId(),
+                session.email(),
+                actorRoles,
+                request,
+                "FILE_DOWNLOADED",
+                "SUCCESS",
+                "FILE",
+                doc.getId().toString(),
+                traceId,
+                "fileName=" + doc.getOriginalFilename() + ", versionNo=" + version.getVersionNo());
 
         String safeFilename = doc.getOriginalFilename().replace("\"", "_");
         MediaType mediaType = resolveSafeMediaType(version.getMimeType());
@@ -436,13 +541,37 @@ public class DocumentTransferController {
                     .body(Map.of("message", "Authentication required."));
         }
 
+        List<String> actorRoles = rolesForUser(session.userId());
+
         if (file == null || file.isEmpty()) {
+            auditLogService.record(
+                    session.userId(),
+                    session.email(),
+                    actorRoles,
+                    request,
+                    "PROJECT_DOCUMENT_UPLOADED",
+                    "FAILED",
+                    "PROJECT",
+                    projectId.toString(),
+                    traceId,
+                    "Uploaded file must not be empty");
             return ResponseEntity.badRequest()
                     .header(CORRELATION_HEADER, traceId)
                     .body(Map.of("message", "Uploaded file must not be empty."));
         }
 
         if (!accessScopeService.canAccessProject(session.userId(), projectId)) {
+            auditLogService.record(
+                    session.userId(),
+                    session.email(),
+                    actorRoles,
+                    request,
+                    "PROJECT_DOCUMENT_UPLOADED",
+                    "FAILED",
+                    "PROJECT",
+                    projectId.toString(),
+                    traceId,
+                    "Project not found or access denied");
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .header(CORRELATION_HEADER, traceId)
                     .body(Map.of("message", "Project not found or access denied."));
@@ -450,6 +579,17 @@ public class DocumentTransferController {
 
         ProjectEntity project = projectRepository.findById(projectId).orElse(null);
         if (project == null) {
+            auditLogService.record(
+                    session.userId(),
+                    session.email(),
+                    actorRoles,
+                    request,
+                    "PROJECT_DOCUMENT_UPLOADED",
+                    "FAILED",
+                    "PROJECT",
+                    projectId.toString(),
+                    traceId,
+                    "Project not found");
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .header(CORRELATION_HEADER, traceId)
                     .body(Map.of("message", "Project not found."));
@@ -494,6 +634,17 @@ public class DocumentTransferController {
             }
             wrapped = keyManagementService.wrapDek(dek, aadBytes);
         } catch (IOException ex) {
+            auditLogService.record(
+                    session.userId(),
+                    session.email(),
+                    actorRoles,
+                    request,
+                    "PROJECT_DOCUMENT_UPLOADED",
+                    "FAILED",
+                    "PROJECT",
+                    project.getId().toString(),
+                    traceId,
+                    "Failed to encrypt and store file=" + cleanFilename);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                     .header(CORRELATION_HEADER, traceId)
                     .body(Map.of("message", "Failed to encrypt and store uploaded file."));
@@ -547,6 +698,21 @@ public class DocumentTransferController {
             accessScopeService.createInboundUploadApproval(docId, session.userId(), normalizedClassification);
         }
 
+        auditLogService.record(
+                session.userId(),
+                session.email(),
+                actorRoles,
+                request,
+                "PROJECT_DOCUMENT_UPLOADED",
+                "SUCCESS",
+                "FILE",
+                doc.getId().toString(),
+                traceId,
+                "projectId=" + project.getId()
+                        + ", fileName=" + cleanFilename
+                        + ", classification=" + normalizedClassification
+                        + ", status=" + doc.getStatus());
+
         return ResponseEntity.status(HttpStatus.CREATED)
                 .header(CORRELATION_HEADER, traceId)
                 .body(Map.of(
@@ -578,18 +744,45 @@ public class DocumentTransferController {
                     .body(Map.of("message", "Authentication required."));
         }
 
+        List<String> actorRoles = rolesForUser(session.userId());
+
         DocumentEntity doc = documentRepository.findById(id).orElse(null);
         if (doc == null) {
+            auditLogService.record(
+                    session.userId(),
+                    session.email(),
+                    actorRoles,
+                    request,
+                    "FILE_DELETED",
+                    "FAILED",
+                    "FILE",
+                    id.toString(),
+                    traceId,
+                    "Document not found");
             return ResponseEntity.notFound()
                     .header(CORRELATION_HEADER, traceId)
                     .build();
         }
 
         if (doc.getOwnerUserId() != null && !doc.getOwnerUserId().equals(session.userId())) {
+            auditLogService.record(
+                    session.userId(),
+                    session.email(),
+                    actorRoles,
+                    request,
+                    "FILE_DELETED",
+                    "FAILED",
+                    "FILE",
+                    doc.getId().toString(),
+                    traceId,
+                    "Forbidden delete for fileName=" + doc.getOriginalFilename());
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .header(CORRELATION_HEADER, traceId)
                     .body(Map.of("message", "Only the document owner can delete this file."));
         }
+
+        String deletedName = doc.getOriginalFilename();
+        UUID deletedProjectId = doc.getProjectId();
 
         doc.setCurrentVersionId(null);
         documentRepository.saveAndFlush(doc);
@@ -598,9 +791,37 @@ public class DocumentTransferController {
         versionRepository.deleteAll(versions);
         documentRepository.delete(doc);
 
+        auditLogService.record(
+                session.userId(),
+                session.email(),
+                actorRoles,
+                request,
+                "FILE_DELETED",
+                "SUCCESS",
+                "FILE",
+                id.toString(),
+                traceId,
+                "fileName=" + deletedName + ", projectId=" + deletedProjectId);
+
         return ResponseEntity.noContent()
                 .header(CORRELATION_HEADER, traceId)
                 .build();
+    }
+
+    private List<String> rolesForUser(UUID userId) {
+        if (userId == null) {
+            return List.of();
+        }
+        return userRoleRepository.findByUserId(userId).stream()
+                .map(UserRoleEntity::getRoleId)
+                .filter(Objects::nonNull)
+                .map(roleId -> roleRepository.findById(roleId).map(RoleEntity::getCode).orElse(null))
+                .filter(Objects::nonNull)
+                .map(String::trim)
+                .filter(code -> !code.isEmpty())
+                .distinct()
+                .sorted()
+                .toList();
     }
 
     private boolean isExternalUser(UUID userId) {

@@ -66,7 +66,7 @@ export default function AdminOrganizationsPage() {
                 className={`rounded-lg px-3 py-1.5 text-xs font-medium ${
                   typeFilter === t
                     ? "bg-gray-900 text-white"
-                    : "border border-gray-300 bg-white text-gray-700 hover:bg-gray-50"
+                    : "border border-gray-300 bg-white text-gray-700 hover:bg-gray-200"
                 }`}
               >
                 {t}

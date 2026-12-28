@@ -46,6 +46,10 @@ export default function AdminSubNav() {
             href: "/admin/accounts",
             label: "Registered Accounts",
           },
+          {
+            href: "/admin/audit-logs",
+            label: "Activity Logs",
+          },
         ]
       : []),
     {
@@ -59,7 +63,7 @@ export default function AdminSubNav() {
       <div className="flex flex-wrap items-center gap-2">
         <Link
           href="/"
-          className="rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100"
+          className="rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-200"
         >
           ← Back to Portal
         </Link>
@@ -73,7 +77,7 @@ export default function AdminSubNav() {
               className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
                 isActive
                   ? "bg-gray-900 text-white"
-                  : "border border-gray-300 bg-white text-gray-700 hover:bg-gray-50"
+                  : "border border-gray-300 bg-white text-gray-700 hover:bg-gray-200"
               }`}
             >
               {tab.label}

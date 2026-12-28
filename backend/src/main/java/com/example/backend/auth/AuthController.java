@@ -10,6 +10,8 @@ import java.util.Map;
 import com.example.backend.accesscontrol.RoleEntity;
 import com.example.backend.accesscontrol.RoleRepository;
 import com.example.backend.accesscontrol.UserRoleRepository;
+import com.example.backend.accesscontrol.UserRoleEntity;
+import com.example.backend.audit.AuditLogService;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -28,6 +30,9 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.bind.annotation.CookieValue;
 import org.springframework.web.bind.annotation.GetMapping;
+import jakarta.servlet.http.HttpServletRequest;
+import com.example.backend.auth.SessionCookieFilter;
+import com.example.backend.auth.SessionService;
 
 @RestController
 @RequestMapping("/api/v1/auth")
@@ -48,6 +53,7 @@ public class AuthController {
         private final PasswordEncoder passwordEncoder;
         private final TotpService totpService;
         private final SessionService sessionService;
+        private final AuditLogService auditLogService;
 
         public AuthController(
                 OrganizationRepository organizationRepository,
@@ -57,7 +63,8 @@ public class AuthController {
                 RoleRepository roleRepository,
                 PasswordEncoder passwordEncoder,
                 TotpService totpService,
-                SessionService sessionService) {
+                SessionService sessionService,
+                AuditLogService auditLogService) {
                 this.organizationRepository = organizationRepository;
                 this.userRepository = userRepository;
                 this.mfaFactorRepository = mfaFactorRepository;
@@ -66,6 +73,7 @@ public class AuthController {
                 this.passwordEncoder = passwordEncoder;
                 this.totpService = totpService;
                 this.sessionService = sessionService;
+                this.auditLogService = auditLogService;
         }
 
     private final SecureRandom secureRandom = new SecureRandom();
@@ -81,6 +89,22 @@ public class AuthController {
     private record PendingMfaChallenge(UUID userId, String email, Instant expiresAt) {}
 
     private record AuthenticatedSession(UUID userId, String email, UUID organizationId, Instant expiresAt) {}
+
+        private List<String> rolesForUser(UUID userId) {
+        if (userId == null) {
+                return List.of();
+        }
+        return userRoleRepository.findByUserId(userId).stream()
+                .map(UserRoleEntity::getRoleId)
+                .filter(Objects::nonNull)
+                .map(roleId -> roleRepository.findById(roleId).map(RoleEntity::getCode).orElse(null))
+                .filter(Objects::nonNull)
+                .map(String::trim)
+                .filter(code -> !code.isEmpty())
+                .distinct()
+                .sorted()
+                .toList();
+        }
 
     @PostMapping("/register")
     @Transactional
@@ -99,12 +123,28 @@ public class AuthController {
     @Transactional
     public ResponseEntity<?> login(
             @RequestBody LoginRequest request,
-            @RequestHeader(value = CORRELATION_HEADER, required = false) String correlationId) {
+            @RequestHeader(value = CORRELATION_HEADER, required = false) String correlationId,
+            HttpServletRequest httpRequest) {
         String traceId = resolveCorrelationId(correlationId);
 
         if (request == null
                 || !StringUtils.hasText(request.email())
                 || !StringUtils.hasText(request.password())) {
+            String emailAttempt = (request != null && request.email() != null)
+                    ? request.email().trim().toLowerCase()
+                    : "";
+            auditLogService.record(
+                    null,
+                    emailAttempt,
+                    List.of(),
+                    httpRequest,
+                    "USER_LOGIN",
+                    "FAILED",
+                    "USER",
+                    null,
+                    traceId,
+                    "Missing email or password"
+            );
             return ResponseEntity.badRequest()
                     .header(CORRELATION_HEADER, traceId)
                     .body(Map.of("message", "Email and password are required."));
@@ -115,28 +155,78 @@ public class AuthController {
         OffsetDateTime now = OffsetDateTime.now();
 
         if (user == null) {
+            auditLogService.record(
+                    null,
+                    normalizedEmail,
+                    List.of(),
+                    httpRequest,
+                    "USER_LOGIN",
+                    "FAILED",
+                    "USER",
+                    null,
+                    traceId,
+                    "User not found"
+            );
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .header(CORRELATION_HEADER, traceId)
                     .body(Map.of("message", "Invalid email or password."));
         }
 
+        List<String> userRoles = rolesForUser(user.getId());
+
         if ("LOCKED".equals(user.getStatus())
                 && user.getLockedUntil() != null
                 && user.getLockedUntil().isAfter(now)) {
+            auditLogService.record(
+                    user.getId(),
+                    user.getEmail(),
+                    userRoles,
+                    httpRequest,
+                    "USER_LOGIN",
+                    "FAILED",
+                    "USER",
+                    user.getId().toString(),
+                    traceId,
+                    "Account temporarily locked until " + user.getLockedUntil()
+            );
             return ResponseEntity.status(HttpStatus.LOCKED)
                     .header(CORRELATION_HEADER, traceId)
                     .body(Map.of("message", "Account is temporarily locked due to failed login attempts."));
         }
 
         if (!"ACTIVE".equals(user.getStatus()) && !"LOCKED".equals(user.getStatus())) {
-                if (user.getAccessExpiresAt() != null && !user.getAccessExpiresAt().isAfter(now)) {
-                        user.setStatus("DISABLED");
-                        user.setUpdatedAt(now);
-                        userRepository.save(user);
-                        return ResponseEntity.status(HttpStatus.FORBIDDEN)
-                                .header(CORRELATION_HEADER, traceId)
-                                .body(Map.of("message", "External account access has expired. Contact your internal sponsor or administrator."));
-                }
+            if (user.getAccessExpiresAt() != null && !user.getAccessExpiresAt().isAfter(now)) {
+                user.setStatus("DISABLED");
+                user.setUpdatedAt(now);
+                userRepository.save(user);
+                auditLogService.record(
+                        user.getId(),
+                        user.getEmail(),
+                        userRoles,
+                        httpRequest,
+                        "USER_LOGIN",
+                        "FAILED",
+                        "USER",
+                        user.getId().toString(),
+                        traceId,
+                        "External account expired; status set to DISABLED"
+                );
+                return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                        .header(CORRELATION_HEADER, traceId)
+                        .body(Map.of("message", "External account access has expired. Contact your internal sponsor or administrator."));
+            }
+            auditLogService.record(
+                    user.getId(),
+                    user.getEmail(),
+                    userRoles,
+                    httpRequest,
+                    "USER_LOGIN",
+                    "FAILED",
+                    "USER",
+                    user.getId().toString(),
+                    traceId,
+                    "Account status is " + user.getStatus()
+            );
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .header(CORRELATION_HEADER, traceId)
                     .body(Map.of("message", "Account is not active."));
@@ -146,12 +236,28 @@ public class AuthController {
             int attempts = user.getFailedLoginAttempts() + 1;
             user.setFailedLoginAttempts(attempts);
             user.setUpdatedAt(now);
+            boolean lockedNow = false;
             if (attempts >= MAX_FAILED_ATTEMPTS) {
                 user.setStatus("LOCKED");
                 user.setLockedUntil(now.plus(LOCKOUT_DURATION));
+                lockedNow = true;
             }
             userRepository.save(user);
 
+            auditLogService.record(
+                    user.getId(),
+                    user.getEmail(),
+                    userRoles,
+                    httpRequest,
+                    "USER_LOGIN",
+                    "FAILED",
+                    "USER",
+                    user.getId().toString(),
+                    traceId,
+                    lockedNow
+                            ? "Invalid password; account locked after " + attempts + " attempts"
+                            : "Invalid password (attempt " + attempts + ")"
+            );
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .header(CORRELATION_HEADER, traceId)
                     .body(Map.of("message", "Invalid email or password."));
@@ -172,12 +278,38 @@ public class AuthController {
                             user.getEmail(),
                             Instant.now().plus(CHALLENGE_TTL)));
 
+            auditLogService.record(
+                    user.getId(),
+                    user.getEmail(),
+                    userRoles,
+                    httpRequest,
+                    "USER_LOGIN_MFA_CHALLENGE",
+                    "SUCCESS",
+                    "USER",
+                    user.getId().toString(),
+                    traceId,
+                    "Password verified; MFA challenge issued"
+            );
+
             return ResponseEntity.ok()
                     .header(CORRELATION_HEADER, traceId)
                     .body(Map.of(
                             "mfaRequired", true,
                             "mfaChallengeToken", challengeToken));
         }
+
+        auditLogService.record(
+                user.getId(),
+                user.getEmail(),
+                userRoles,
+                httpRequest,
+                "USER_LOGIN",
+                "SUCCESS",
+                "USER",
+                user.getId().toString(),
+                traceId,
+                "Session established"
+        );
 
         return issueSessionResponse(user, traceId);
     }
@@ -261,13 +393,6 @@ public class AuthController {
         user.getId(),
         user.getEmail(),
         user.getOrganizationId());
-        // activeSessions.put(
-        //         sessionToken,
-        //         new AuthenticatedSession(
-        //                 user.getId(),
-        //                 user.getEmail(),
-        //                 user.getOrganizationId(),
-        //                 Instant.now().plus(SESSION_TTL)));
 
         ResponseCookie cookie = ResponseCookie.from(SessionService.SESSION_COOKIE_NAME, sessionToken)
                 .httpOnly(true)

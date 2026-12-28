@@ -1,6 +1,10 @@
 package com.example.backend.organizations;
 
+import com.example.backend.accesscontrol.RoleEntity;
+import com.example.backend.accesscontrol.RoleRepository;
+import com.example.backend.accesscontrol.UserRoleEntity;
 import com.example.backend.accesscontrol.UserRoleRepository;
+import com.example.backend.audit.AuditLogService;
 import com.example.backend.auth.OrganizationEntity;
 import com.example.backend.auth.OrganizationRepository;
 import com.example.backend.auth.SessionCookieFilter;
@@ -9,7 +13,9 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
@@ -33,15 +39,21 @@ public class OrganizationController {
 
     private final OrganizationRepository organizationRepository;
     private final UserRoleRepository userRoleRepository;
+    private final RoleRepository roleRepository;
     private final SessionService sessionService;
+    private final AuditLogService auditLogService;
 
     public OrganizationController(
             OrganizationRepository organizationRepository,
             UserRoleRepository userRoleRepository,
-            SessionService sessionService) {
+            RoleRepository roleRepository,
+            SessionService sessionService,
+            AuditLogService auditLogService) {
         this.organizationRepository = organizationRepository;
         this.userRoleRepository = userRoleRepository;
+        this.roleRepository = roleRepository;
         this.sessionService = sessionService;
+        this.auditLogService = auditLogService;
     }
 
     public record CreateOrganizationRequest(String name, String type) {}
@@ -106,23 +118,58 @@ public class OrganizationController {
                     .body(Map.of("message", "Authentication required."));
         }
 
+        List<String> actorRoles = rolesForUser(session.userId());
+
         boolean isAdmin = userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN")
                 || userRoleRepository.userHasRole(session.userId(), "SUPER_ADMIN");
         if (!isAdmin) {
+            auditLogService.record(
+                    session.userId(),
+                    session.email(),
+                    actorRoles,
+                    request,
+                    "ORG_CREATED",
+                    "FAILED",
+                    "ORGANIZATION",
+                    null,
+                    traceId,
+                    "Forbidden organization registration attempt");
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .header(CORRELATION_HEADER, traceId)
                     .body(Map.of("message", "Only INTERNAL_ADMIN can register organizations."));
         }
 
         if (req == null || !StringUtils.hasText(req.name()) || !StringUtils.hasText(req.type())) {
+            auditLogService.record(
+                    session.userId(),
+                    session.email(),
+                    actorRoles,
+                    request,
+                    "ORG_CREATED",
+                    "FAILED",
+                    "ORGANIZATION",
+                    null,
+                    traceId,
+                    "Missing organization name or type");
             return ResponseEntity.badRequest()
                     .header(CORRELATION_HEADER, traceId)
                     .body(Map.of("message", "Organization name and type (INTERNAL, CUSTOMER, VENDOR) are required."));
         }
 
         String normalizedName = req.name().trim();
-        String normalizedType = req.type().trim().toUpperCase();
+        String normalizedType = req.type().trim().toUpperCase(Locale.ROOT);
         if (!ALLOWED_TYPES.contains(normalizedType)) {
+            auditLogService.record(
+                    session.userId(),
+                    session.email(),
+                    actorRoles,
+                    request,
+                    "ORG_CREATED",
+                    "FAILED",
+                    "ORGANIZATION",
+                    null,
+                    traceId,
+                    "Invalid organization type=" + normalizedType + ", name=" + normalizedName);
             return ResponseEntity.badRequest()
                     .header(CORRELATION_HEADER, traceId)
                     .body(Map.of("message", "Invalid organization type. Allowed: INTERNAL, CUSTOMER, VENDOR."));
@@ -132,6 +179,17 @@ public class OrganizationController {
                 .anyMatch(o -> o.getName().equalsIgnoreCase(normalizedName)
                         && o.getType().equalsIgnoreCase(normalizedType));
         if (duplicate) {
+            auditLogService.record(
+                    session.userId(),
+                    session.email(),
+                    actorRoles,
+                    request,
+                    "ORG_CREATED",
+                    "FAILED",
+                    "ORGANIZATION",
+                    null,
+                    traceId,
+                    "Duplicate organization name=" + normalizedName + ", type=" + normalizedType);
             return ResponseEntity.status(HttpStatus.CONFLICT)
                     .header(CORRELATION_HEADER, traceId)
                     .body(Map.of("message", "An organization with this name and type already exists."));
@@ -145,16 +203,44 @@ public class OrganizationController {
         org.setStatus("ACTIVE");
         org.setCreatedAt(now);
         org.setUpdatedAt(now);
-        organizationRepository.save(org);
+        OrganizationEntity savedOrg = organizationRepository.save(org);
+
+        auditLogService.record(
+                session.userId(),
+                session.email(),
+                actorRoles,
+                request,
+                "ORG_CREATED",
+                "SUCCESS",
+                "ORGANIZATION",
+                savedOrg.getId().toString(),
+                traceId,
+                "name=" + savedOrg.getName() + ", type=" + savedOrg.getType() + ", status=" + savedOrg.getStatus());
 
         return ResponseEntity.status(HttpStatus.CREATED)
                 .header(CORRELATION_HEADER, traceId)
                 .body(new OrganizationSummaryDto(
-                        org.getId(),
-                        org.getName(),
-                        org.getType(),
-                        org.getStatus(),
-                        org.getCreatedAt()));
+                        savedOrg.getId(),
+                        savedOrg.getName(),
+                        savedOrg.getType(),
+                        savedOrg.getStatus(),
+                        savedOrg.getCreatedAt()));
+    }
+
+    private List<String> rolesForUser(UUID userId) {
+        if (userId == null) {
+            return List.of();
+        }
+        return userRoleRepository.findByUserId(userId).stream()
+                .map(UserRoleEntity::getRoleId)
+                .filter(Objects::nonNull)
+                .map(roleId -> roleRepository.findById(roleId).map(RoleEntity::getCode).orElse(null))
+                .filter(Objects::nonNull)
+                .map(String::trim)
+                .filter(code -> !code.isEmpty())
+                .distinct()
+                .sorted()
+                .toList();
     }
 
     private SessionService.AuthenticatedSession resolveSession(

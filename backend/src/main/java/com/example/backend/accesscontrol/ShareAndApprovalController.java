@@ -1,5 +1,6 @@
 package com.example.backend.accesscontrol;
 
+import com.example.backend.audit.AuditLogService;
 import com.example.backend.auth.SessionCookieFilter;
 import com.example.backend.auth.SessionService;
 import jakarta.servlet.http.HttpServletRequest;
@@ -12,6 +13,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
@@ -37,6 +39,8 @@ public class ShareAndApprovalController {
     private final ApprovalDecisionRepository approvalDecisionRepository;
     private final SessionService sessionService;
     private final UserRoleRepository userRoleRepository;
+    private final RoleRepository roleRepository;
+    private final AuditLogService auditLogService;
 
     public ShareAndApprovalController(
             JdbcTemplate jdbcTemplate,
@@ -44,13 +48,17 @@ public class ShareAndApprovalController {
             ApprovalRequestRepository approvalRequestRepository,
             ApprovalDecisionRepository approvalDecisionRepository,
             SessionService sessionService,
-            UserRoleRepository userRoleRepository) {
+            UserRoleRepository userRoleRepository,
+            RoleRepository roleRepository,
+            AuditLogService auditLogService) {
         this.jdbcTemplate = jdbcTemplate;
         this.shareRepository = shareRepository;
         this.approvalRequestRepository = approvalRequestRepository;
         this.approvalDecisionRepository = approvalDecisionRepository;
         this.sessionService = sessionService;
         this.userRoleRepository = userRoleRepository;
+        this.roleRepository = roleRepository;
+        this.auditLogService = auditLogService;
     }
 
     public record CreateShareRequest(
@@ -87,14 +95,20 @@ public class ShareAndApprovalController {
             HttpServletRequest request,
             @CookieValue(name = SessionService.SESSION_COOKIE_NAME, required = false) String sessionCookie) {
 
+        String corrId = correlationId(request);
         SessionService.AuthenticatedSession session = resolveSession(request, sessionCookie);
         if (session == null) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(Map.of("message", "Authentication required."));
         }
         UUID actorId = session.userId();
+        List<String> actorRoles = rolesForUser(actorId);
 
         if (req == null || req.targetEmail() == null || req.targetEmail().isBlank()) {
+            auditLogService.record(
+                    actorId, session.email(), actorRoles, request,
+                    "SHARE_REQUESTED", "FAILED", "SHARE", null, corrId,
+                    "Recipient email is required");
             return ResponseEntity.badRequest()
                     .body(Map.of("message", "Recipient email is required."));
         }
@@ -105,6 +119,10 @@ public class ShareAndApprovalController {
                 : req.scopeType().trim().toUpperCase(Locale.ROOT);
 
         if (!List.of("PROJECT", "FOLDER", "DOCUMENT").contains(scopeType)) {
+            auditLogService.record(
+                    actorId, session.email(), actorRoles, request,
+                    "SHARE_REQUESTED", "FAILED", "SHARE", null, corrId,
+                    "Invalid scopeType=" + scopeType + ", targetEmail=" + normalizedEmail);
             return ResponseEntity.badRequest()
                     .body(Map.of("message", "Invalid scopeType. Expected PROJECT, FOLDER, or DOCUMENT."));
         }
@@ -115,35 +133,63 @@ public class ShareAndApprovalController {
 
         if ("DOCUMENT".equals(scopeType)) {
             if (resolvedDocumentId == null) {
+                auditLogService.record(
+                        actorId, session.email(), actorRoles, request,
+                        "SHARE_REQUESTED", "FAILED", "SHARE", null, corrId,
+                        "Missing documentId for DOCUMENT share; targetEmail=" + normalizedEmail);
                 return ResponseEntity.badRequest()
                         .body(Map.of("message", "documentId is required for DOCUMENT share."));
             }
             DocumentMeta doc = findDocumentMeta(resolvedDocumentId).orElse(null);
             if (doc == null) {
+                auditLogService.record(
+                        actorId, session.email(), actorRoles, request,
+                        "SHARE_REQUESTED", "FAILED", "DOCUMENT", resolvedDocumentId.toString(), corrId,
+                        "Document not found; targetEmail=" + normalizedEmail);
                 return ResponseEntity.status(HttpStatus.NOT_FOUND)
                         .body(Map.of("message", "Document not found."));
             }
             if (!actorId.equals(doc.ownerUserId()) && !hasRole(actorId, "INTERNAL_ADMIN")) {
+                auditLogService.record(
+                        actorId, session.email(), actorRoles, request,
+                        "SHARE_REQUESTED", "FAILED", "DOCUMENT", resolvedDocumentId.toString(), corrId,
+                        "Forbidden share request; targetEmail=" + normalizedEmail);
                 return ResponseEntity.status(HttpStatus.FORBIDDEN)
                         .body(Map.of("message", "Only the document owner can request sharing."));
             }
             resolvedProjectId = doc.projectId();
         } else if ("FOLDER".equals(scopeType)) {
             if (resolvedProjectId == null || req.folderPath() == null || req.folderPath().isBlank()) {
+                auditLogService.record(
+                        actorId, session.email(), actorRoles, request,
+                        "SHARE_REQUESTED", "FAILED", "FOLDER", null, corrId,
+                        "Missing projectId or folderPath for FOLDER share; targetEmail=" + normalizedEmail);
                 return ResponseEntity.badRequest()
                         .body(Map.of("message", "projectId and folderPath are required for FOLDER share."));
             }
             if (!isProjectOwnerOrAdmin(resolvedProjectId, actorId)) {
+                auditLogService.record(
+                        actorId, session.email(), actorRoles, request,
+                        "SHARE_REQUESTED", "FAILED", "FOLDER", resolvedProjectId.toString(), corrId,
+                        "Forbidden folder share request; targetEmail=" + normalizedEmail);
                 return ResponseEntity.status(HttpStatus.FORBIDDEN)
                         .body(Map.of("message", "Only the project owner can share this folder."));
             }
             normalizedFolderPath = normalizeFolderPath(req.folderPath());
         } else {
             if (resolvedProjectId == null) {
+                auditLogService.record(
+                        actorId, session.email(), actorRoles, request,
+                        "SHARE_REQUESTED", "FAILED", "PROJECT", null, corrId,
+                        "Missing projectId for PROJECT share; targetEmail=" + normalizedEmail);
                 return ResponseEntity.badRequest()
                         .body(Map.of("message", "projectId is required for PROJECT share."));
             }
             if (!isProjectOwnerOrAdmin(resolvedProjectId, actorId)) {
+                auditLogService.record(
+                        actorId, session.email(), actorRoles, request,
+                        "SHARE_REQUESTED", "FAILED", "PROJECT", resolvedProjectId.toString(), corrId,
+                        "Forbidden project share request; targetEmail=" + normalizedEmail);
                 return ResponseEntity.status(HttpStatus.FORBIDDEN)
                         .body(Map.of("message", "Only the project owner can share this project."));
             }
@@ -157,6 +203,10 @@ public class ShareAndApprovalController {
             try {
                 parsedExpiry = OffsetDateTime.parse(req.expiresAt().trim());
             } catch (Exception ex) {
+                auditLogService.record(
+                        actorId, session.email(), actorRoles, request,
+                        "SHARE_REQUESTED", "FAILED", "SHARE", null, corrId,
+                        "Invalid expiresAt=" + req.expiresAt() + ", targetEmail=" + normalizedEmail);
                 return ResponseEntity.badRequest()
                         .body(Map.of("message", "Invalid expiresAt timestamp."));
             }
@@ -166,7 +216,6 @@ public class ShareAndApprovalController {
                 ? "VIEW_DOWNLOAD"
                 : req.permission().trim().toUpperCase(Locale.ROOT);
 
-        // Server-side lookup of manually entered email; never leak existence or org info in response
         Optional<ResolvedUser> targetUser = findActiveUserByEmail(normalizedEmail);
 
         OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
@@ -203,6 +252,22 @@ public class ShareAndApprovalController {
         approvalReq.setCreatedAt(now);
         approvalReq.setUpdatedAt(now);
         approvalRequestRepository.save(approvalReq);
+
+        auditLogService.record(
+                actorId,
+                session.email(),
+                actorRoles,
+                request,
+                "SHARE_REQUESTED",
+                "SUCCESS",
+                "SHARE",
+                shareId.toString(),
+                corrId,
+                "scopeType=" + scopeType
+                        + ", targetEmail=" + normalizedEmail
+                        + ", permission=" + permission
+                        + ", requiredApprovals=" + requiredApprovals
+                        + ", approvalRequestId=" + approvalReq.getId());
 
         return ResponseEntity.status(HttpStatus.CREATED).body(Map.of(
                 "shareId", shareId,
@@ -249,20 +314,30 @@ public class ShareAndApprovalController {
             HttpServletRequest request,
             @CookieValue(name = SessionService.SESSION_COOKIE_NAME, required = false) String sessionCookie) {
 
+        String corrId = correlationId(request);
         SessionService.AuthenticatedSession session = resolveSession(request, sessionCookie);
         if (session == null) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(Map.of("message", "Authentication required."));
         }
         UUID actorId = session.userId();
+        List<String> actorRoles = rolesForUser(actorId);
 
         DocumentShareEntity share = shareRepository.findById(shareId).orElse(null);
         if (share == null) {
+            auditLogService.record(
+                    actorId, session.email(), actorRoles, request,
+                    "SHARE_REVOKED", "FAILED", "SHARE", shareId.toString(), corrId,
+                    "Share not found");
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .body(Map.of("message", "Share not found."));
         }
 
         if (!actorId.equals(share.getOwnerUserId()) && !hasRole(actorId, "INTERNAL_ADMIN")) {
+            auditLogService.record(
+                    actorId, session.email(), actorRoles, request,
+                    "SHARE_REVOKED", "FAILED", "SHARE", share.getId().toString(), corrId,
+                    "Forbidden revoke for targetEmail=" + share.getTargetEmail());
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .body(Map.of("message", "Not authorized to revoke this share."));
         }
@@ -272,6 +347,18 @@ public class ShareAndApprovalController {
         share.setRevokedAt(now);
         share.setUpdatedAt(now);
         shareRepository.save(share);
+
+        auditLogService.record(
+                actorId,
+                session.email(),
+                actorRoles,
+                request,
+                "SHARE_REVOKED",
+                "SUCCESS",
+                "SHARE",
+                share.getId().toString(),
+                corrId,
+                "scopeType=" + share.getScopeType() + ", targetEmail=" + share.getTargetEmail());
 
         return ResponseEntity.ok(Map.of(
                 "shareId", share.getId(),
@@ -304,7 +391,6 @@ public class ShareAndApprovalController {
         List<Map<String, Object>> items = new ArrayList<>();
 
         for (ApprovalRequestEntity ar : pending) {
-            // Separation of duties: requesters cannot approve/decide their own requests
             if (actorId.equals(ar.getRequesterId())) {
                 continue;
             }
@@ -362,14 +448,20 @@ public class ShareAndApprovalController {
             HttpServletRequest request,
             @CookieValue(name = SessionService.SESSION_COOKIE_NAME, required = false) String sessionCookie) {
 
+        String corrId = correlationId(request);
         SessionService.AuthenticatedSession session = resolveSession(request, sessionCookie);
         if (session == null) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(Map.of("message", "Authentication required."));
         }
         UUID actorId = session.userId();
+        List<String> actorRoles = rolesForUser(actorId);
 
         if (!hasRole(actorId, "APPROVER") && !hasRole(actorId, "INTERNAL_ADMIN")) {
+            auditLogService.record(
+                    actorId, session.email(), actorRoles, request,
+                    "APPROVAL_DECIDED", "FAILED", "APPROVAL", approvalId.toString(), corrId,
+                    "APPROVER role required");
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .body(Map.of("message", "APPROVER role required."));
         }
@@ -378,28 +470,47 @@ public class ShareAndApprovalController {
                 ? req.decision().trim().toUpperCase(Locale.ROOT)
                 : "";
         if (!List.of("APPROVED", "REJECTED").contains(decision)) {
+            auditLogService.record(
+                    actorId, session.email(), actorRoles, request,
+                    "APPROVAL_DECIDED", "FAILED", "APPROVAL", approvalId.toString(), corrId,
+                    "Invalid decision=" + decision);
             return ResponseEntity.badRequest()
                     .body(Map.of("message", "Decision must be APPROVED or REJECTED."));
         }
 
         ApprovalRequestEntity ar = approvalRequestRepository.findById(approvalId).orElse(null);
         if (ar == null) {
+            auditLogService.record(
+                    actorId, session.email(), actorRoles, request,
+                    "APPROVAL_DECIDED", "FAILED", "APPROVAL", approvalId.toString(), corrId,
+                    "Approval request not found");
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .body(Map.of("message", "Approval request not found."));
         }
 
         if (!"PENDING".equals(ar.getStatus())) {
+            auditLogService.record(
+                    actorId, session.email(), actorRoles, request,
+                    "APPROVAL_DECIDED", "FAILED", "APPROVAL", approvalId.toString(), corrId,
+                    "Already finalized status=" + ar.getStatus());
             return ResponseEntity.status(HttpStatus.CONFLICT)
                     .body(Map.of("message", "Approval request is already finalized (" + ar.getStatus() + ")."));
         }
 
-        // Separation of duties: requester cannot approve/reject own request
         if (actorId.equals(ar.getRequesterId())) {
+            auditLogService.record(
+                    actorId, session.email(), actorRoles, request,
+                    "APPROVAL_DECIDED", "FAILED", "APPROVAL", approvalId.toString(), corrId,
+                    "SoD violation: requester attempted to decide own request");
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .body(Map.of("message", "Separation of duties violation: requester cannot decide own request."));
         }
 
         if (approvalDecisionRepository.existsByApprovalRequestIdAndApproverId(approvalId, actorId)) {
+            auditLogService.record(
+                    actorId, session.email(), actorRoles, request,
+                    "APPROVAL_DECIDED", "FAILED", "APPROVAL", approvalId.toString(), corrId,
+                    "Duplicate decision by approver");
             return ResponseEntity.status(HttpStatus.CONFLICT)
                     .body(Map.of("message", "You have already recorded a decision on this request."));
         }
@@ -431,6 +542,20 @@ public class ShareAndApprovalController {
                         "UPDATE documents SET status = 'REJECTED', updated_at = ? WHERE id = ?",
                         now, ar.getDocumentId());
             }
+
+            auditLogService.record(
+                    actorId,
+                    session.email(),
+                    actorRoles,
+                    request,
+                    "APPROVAL_DECIDED",
+                    "SUCCESS",
+                    "APPROVAL",
+                    approvalId.toString(),
+                    corrId,
+                    "requestType=" + ar.getRequestType()
+                            + ", decision=REJECTED, finalStatus=REJECTED, shareId=" + ar.getShareId()
+                            + ", documentId=" + ar.getDocumentId());
 
             return ResponseEntity.ok(Map.of(
                     "approvalId", approvalId,
@@ -467,6 +592,23 @@ public class ShareAndApprovalController {
             approvalRequestRepository.save(ar);
         }
 
+        auditLogService.record(
+                actorId,
+                session.email(),
+                actorRoles,
+                request,
+                "APPROVAL_DECIDED",
+                "SUCCESS",
+                "APPROVAL",
+                approvalId.toString(),
+                corrId,
+                "requestType=" + ar.getRequestType()
+                        + ", decision=APPROVED, approvedCount=" + approvedCount
+                        + "/" + ar.getRequiredApprovals()
+                        + ", finalStatus=" + ar.getStatus()
+                        + ", shareId=" + ar.getShareId()
+                        + ", documentId=" + ar.getDocumentId());
+
         return ResponseEntity.ok(Map.of(
                 "approvalId", approvalId,
                 "status", ar.getStatus(),
@@ -478,6 +620,30 @@ public class ShareAndApprovalController {
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
+    private String correlationId(HttpServletRequest request) {
+        if (request == null) {
+            return UUID.randomUUID().toString();
+        }
+        String header = request.getHeader("X-Correlation-ID");
+        return (header != null && !header.isBlank()) ? header.trim() : UUID.randomUUID().toString();
+    }
+
+    private List<String> rolesForUser(UUID userId) {
+        if (userId == null) {
+            return List.of();
+        }
+        return userRoleRepository.findByUserId(userId).stream()
+                .map(UserRoleEntity::getRoleId)
+                .filter(Objects::nonNull)
+                .map(roleId -> roleRepository.findById(roleId).map(RoleEntity::getCode).orElse(null))
+                .filter(Objects::nonNull)
+                .map(String::trim)
+                .filter(code -> !code.isEmpty())
+                .distinct()
+                .sorted()
+                .toList();
+    }
+
     private SessionService.AuthenticatedSession resolveSession(
             HttpServletRequest request, String sessionCookie) {
         Object attr = request.getAttribute(SessionCookieFilter.SESSION_ATTR);
