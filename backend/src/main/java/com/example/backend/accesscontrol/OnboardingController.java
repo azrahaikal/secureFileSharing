@@ -106,12 +106,13 @@ public class OnboardingController {
             String password) {}
 
     public record CreateInviteRequest(
-            String email,
-            String roleCode,
-            UUID organizationId,
-            UUID sponsorUserId,
-            OffsetDateTime accessExpiresAt,
-            OffsetDateTime reviewDueAt) {}
+        String email,
+        String roleCode,
+        UUID organizationId,
+        UUID sponsorOrganizationId,
+        UUID sponsorUserId,
+        OffsetDateTime accessExpiresAt,
+        OffsetDateTime reviewDueAt) {}
 
     public record InternalSponsorDto(
             UUID id,
@@ -317,7 +318,8 @@ public class OnboardingController {
         return ResponseEntity.ok(sponsors);
     }
 
-    // 2. INTERNAL_ADMIN invites an internal user OR external customer/vendor
+    // 2. SUPER_ADMIN / INTERNAL_ADMIN invites internal users (INTERNAL_ADMIN restricted to SUPER_ADMIN)
+    //    OR external customer/vendor accounts
     @PostMapping("/users/invitations")
     @Transactional
     public ResponseEntity<?> inviteUser(
@@ -331,6 +333,9 @@ public class OnboardingController {
         }
 
         List<String> actorRoles = rolesForUser(session.userId());
+        boolean isSuperAdmin = actorRoles.contains("SUPER_ADMIN");
+        boolean isInternalAdmin = actorRoles.contains("INTERNAL_ADMIN");
+
         String attemptedEmail = (req != null && StringUtils.hasText(req.email()))
                 ? req.email().trim().toLowerCase(Locale.ROOT)
                 : "";
@@ -338,7 +343,7 @@ public class OnboardingController {
                 ? req.roleCode().trim().toUpperCase(Locale.ROOT)
                 : "INTERNAL_USER";
 
-        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN") && !userRoleRepository.userHasRole(session.userId(), "SUPER_ADMIN")) {
+        if (!isInternalAdmin && !isSuperAdmin) {
             auditLogService.record(
                     session.userId(), session.email(), actorRoles, request,
                     "USER_INVITED", "FAILED", "USER_INVITATION", null, corrId,
@@ -354,16 +359,25 @@ public class OnboardingController {
         }
 
         String targetRole = attemptedRole;
-        if ("INTERNAL_ADMIN".equals(targetRole) || "SUPER_ADMIN".equals(targetRole)) {
+        if ("SUPER_ADMIN".equals(targetRole)) {
             auditLogService.record(
                     session.userId(), session.email(), actorRoles, request,
                     "USER_INVITED", "FAILED", "USER_INVITATION", null, corrId,
                     "Invite rejected for email=" + attemptedEmail + ", role=" + targetRole);
             return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                    .body(Map.of("message", "INTERNAL_ADMIN accounts cannot be created via invitation."));
+                    .body(Map.of("message", "SUPER_ADMIN accounts cannot be created via invitation."));
         }
 
-        boolean isInternalRole = "INTERNAL_USER".equals(targetRole) || "APPROVER".equals(targetRole);
+        if ("INTERNAL_ADMIN".equals(targetRole) && !isSuperAdmin) {
+            auditLogService.record(
+                    session.userId(), session.email(), actorRoles, request,
+                    "USER_INVITED", "FAILED", "USER_INVITATION", null, corrId,
+                    "Forbidden INTERNAL_ADMIN invite attempt for email=" + attemptedEmail);
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(Map.of("message", "Only SUPER_ADMIN can invite INTERNAL_ADMIN accounts."));
+        }
+
+        boolean isInternalRole = "INTERNAL_ADMIN".equals(targetRole) || "INTERNAL_USER".equals(targetRole) || "APPROVER".equals(targetRole);
         boolean isExternalRole = "CUSTOMER".equals(targetRole) || "VENDOR".equals(targetRole);
         if (!isInternalRole && !isExternalRole) {
             auditLogService.record(
@@ -398,7 +412,47 @@ public class OnboardingController {
         OffsetDateTime reviewDueAt = null;
 
         if (isInternalRole) {
-            targetOrgId = session.organizationId();
+            UUID requestedInternalOrgId = req.organizationId();
+            if (isInternalAdmin && !isSuperAdmin) {
+                if (session.organizationId() == null) {
+                    auditLogService.record(
+                            session.userId(), session.email(), actorRoles, request,
+                            "USER_INVITED", "FAILED", "USER_INVITATION", null, corrId,
+                            "Invite rejected: INTERNAL_ADMIN has no organizationId");
+                    return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                            .body(Map.of("message", "Your account is not bound to an internal organization."));
+                }
+                if (requestedInternalOrgId != null && !requestedInternalOrgId.equals(session.organizationId())) {
+                    auditLogService.record(
+                            session.userId(), session.email(), actorRoles, request,
+                            "USER_INVITED", "FAILED", "USER_INVITATION", null, corrId,
+                            "Forbidden cross-unit internal invite for email=" + attemptedEmail);
+                    return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                            .body(Map.of("message", "INTERNAL_ADMIN can only invite users into their own organization."));
+                }
+                targetOrgId = session.organizationId();
+            } else {
+                targetOrgId = requestedInternalOrgId != null ? requestedInternalOrgId : session.organizationId();
+            }
+
+            if (targetOrgId == null) {
+                auditLogService.record(
+                        session.userId(), session.email(), actorRoles, request,
+                        "USER_INVITED", "FAILED", "USER_INVITATION", null, corrId,
+                        "Invite rejected for email=" + attemptedEmail + ": missing internal organizationId");
+                return ResponseEntity.badRequest()
+                        .body(Map.of("message", "Internal organization is required for internal invitations."));
+            }
+
+            OrganizationEntity internalOrg = organizationRepository.findById(targetOrgId).orElse(null);
+            if (internalOrg == null || !"INTERNAL".equalsIgnoreCase(internalOrg.getType())) {
+                auditLogService.record(
+                        session.userId(), session.email(), actorRoles, request,
+                        "USER_INVITED", "FAILED", "USER_INVITATION", null, corrId,
+                        "Invite rejected for email=" + attemptedEmail + ": invalid internal org");
+                return ResponseEntity.badRequest()
+                        .body(Map.of("message", "Target organization must exist and be of type INTERNAL."));
+            }
         } else {
             if (req.organizationId() == null) {
                 auditLogService.record(
@@ -437,6 +491,7 @@ public class OnboardingController {
             UserEntity sponsor = userRepository.findById(req.sponsorUserId()).orElse(null);
             boolean validInternalSponsor = sponsor != null
                     && "ACTIVE".equals(sponsor.getStatus())
+                    && sponsor.getOrganizationId() != null
                     && organizationRepository.findById(sponsor.getOrganizationId())
                             .map(org -> "INTERNAL".equals(org.getType()) && "ACTIVE".equals(org.getStatus()))
                             .orElse(false);
@@ -447,6 +502,26 @@ public class OnboardingController {
                         "Invite rejected for email=" + attemptedEmail + ": invalid sponsor");
                 return ResponseEntity.badRequest()
                         .body(Map.of("message", "Internal Sponsor must be an active INTERNAL user."));
+            }
+
+            if (isInternalAdmin && !isSuperAdmin) {
+                if (session.organizationId() == null || !session.organizationId().equals(sponsor.getOrganizationId())) {
+                    auditLogService.record(
+                            session.userId(), session.email(), actorRoles, request,
+                            "USER_INVITED", "FAILED", "USER_INVITATION", null, corrId,
+                            "Forbidden cross-unit sponsor assignment for email=" + attemptedEmail);
+                    return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                            .body(Map.of("message", "INTERNAL_ADMIN can only assign sponsors from their own organization."));
+                }
+            }
+
+            if (req.sponsorOrganizationId() != null && !req.sponsorOrganizationId().equals(sponsor.getOrganizationId())) {
+                auditLogService.record(
+                        session.userId(), session.email(), actorRoles, request,
+                        "USER_INVITED", "FAILED", "USER_INVITATION", null, corrId,
+                        "Invite rejected for email=" + attemptedEmail + ": sponsorOrganizationId mismatch");
+                return ResponseEntity.badRequest()
+                        .body(Map.of("message", "Sponsoring organization does not match the selected Internal Sponsor's organization."));
             }
 
             if (req.accessExpiresAt() == null || !req.accessExpiresAt().isAfter(now)) {
