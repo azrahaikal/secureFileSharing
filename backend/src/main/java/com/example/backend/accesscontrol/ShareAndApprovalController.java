@@ -382,7 +382,7 @@ public class ShareAndApprovalController {
         }
         UUID actorId = session.userId();
 
-        if (!hasRole(actorId, "APPROVER") && !hasRole(actorId, "INTERNAL_ADMIN")) {
+        if (!hasRole(actorId, "APPROVER") && !hasRole(actorId, "INTERNAL_ADMIN") && !hasRole(actorId, "SUPER_ADMIN")) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .body(Map.of("message", "APPROVER role required."));
         }
@@ -457,7 +457,7 @@ public class ShareAndApprovalController {
         UUID actorId = session.userId();
         List<String> actorRoles = rolesForUser(actorId);
 
-        if (!hasRole(actorId, "APPROVER") && !hasRole(actorId, "INTERNAL_ADMIN")) {
+        if (!hasRole(actorId, "APPROVER") && !hasRole(actorId, "INTERNAL_ADMIN") && !hasRole(actorId, "SUPER_ADMIN")) {
             auditLogService.record(
                     actorId, session.email(), actorRoles, request,
                     "APPROVAL_DECIDED", "FAILED", "APPROVAL", approvalId.toString(), corrId,

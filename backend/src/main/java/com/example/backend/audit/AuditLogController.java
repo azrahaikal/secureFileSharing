@@ -120,9 +120,9 @@ public class AuditLogController {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(Map.of("message", "Authentication required."));
         }
-        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN")) {
+        if (!userRoleRepository.userHasRole(session.userId(), "SUPER_ADMIN")) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
-                    .body(Map.of("message", "Only INTERNAL_ADMIN can view or export activity logs."));
+                    .body(Map.of("message", "Only SUPER_ADMIN can view or export activity logs."));
         }
         return null;
     }

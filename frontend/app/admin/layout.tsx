@@ -42,7 +42,7 @@ export default function AdminLayout({
           ? meData.roles.map((r: unknown) => String(r).toUpperCase())
           : [];
 
-        const isAdmin = roles.includes("INTERNAL_ADMIN");
+        const isAdmin = roles.includes("INTERNAL_ADMIN") || roles.includes("SUPER_ADMIN");
         const isApprover = roles.includes("APPROVER");
 
         if (!isAdmin && !isApprover) {

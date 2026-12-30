@@ -47,4 +47,26 @@ public class OrganizationEntity {
 
     public OffsetDateTime getUpdatedAt() { return updatedAt; }
     public void setUpdatedAt(OffsetDateTime updatedAt) { this.updatedAt = updatedAt; }
+
+    @Column(name = "storage_quota_bytes")
+    private Long storageQuotaBytes;
+
+    @Column(name = "storage_used_bytes", nullable = false)
+    private long storageUsedBytes = 0L;
+
+    public Long getStorageQuotaBytes() {
+        return storageQuotaBytes;
+    }
+
+    public void setStorageQuotaBytes(Long storageQuotaBytes) {
+        this.storageQuotaBytes = storageQuotaBytes;
+    }
+
+    public long getStorageUsedBytes() {
+        return storageUsedBytes;
+    }
+
+    public void setStorageUsedBytes(long storageUsedBytes) {
+        this.storageUsedBytes = storageUsedBytes;
+    }
 }

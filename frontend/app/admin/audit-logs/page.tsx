@@ -98,7 +98,7 @@ export default function AdminActivityLogsPage() {
   const [rangeInitialized, setRangeInitialized] = useState<boolean>(false);
 
   const [page, setPage] = useState<number>(0);
-  const [size] = useState<number>(25);
+  const [size] = useState<number>(10);
   const [totalPages, setTotalPages] = useState<number>(0);
   const [totalElements, setTotalElements] = useState<number>(0);
 

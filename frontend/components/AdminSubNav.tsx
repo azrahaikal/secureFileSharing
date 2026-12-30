@@ -18,7 +18,7 @@ export default function AdminSubNav() {
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (active && Array.isArray(data?.roles)) {
-          setRoles(data.roles.map(String));
+          setRoles(data.roles.map((r: unknown) => String(r).trim().toUpperCase()));
         }
       })
       .catch(() => {
@@ -29,10 +29,12 @@ export default function AdminSubNav() {
     };
   }, []);
 
-  const isAdmin = roles.includes("INTERNAL_ADMIN");
+  const isSuperAdmin = roles.includes("SUPER_ADMIN");
+  const isInternalAdmin = roles.includes("INTERNAL_ADMIN");
+  const canManageAdmin = isSuperAdmin || isInternalAdmin;
 
   const tabs = [
-    ...(isAdmin
+    ...(canManageAdmin
       ? [
           {
             href: "/admin/onboarding",
@@ -46,9 +48,17 @@ export default function AdminSubNav() {
             href: "/admin/accounts",
             label: "Registered Accounts",
           },
+        ]
+      : []),
+    ...(isSuperAdmin
+      ? [
           {
             href: "/admin/audit-logs",
             label: "Activity Logs",
+          },
+          {
+            href: "/admin/tenants",
+            label: "Tenants",
           },
         ]
       : []),

@@ -8,6 +8,8 @@ import com.example.backend.accesscontrol.RoleRepository;
 import com.example.backend.accesscontrol.UserRoleEntity;
 import com.example.backend.accesscontrol.UserRoleRepository;
 import com.example.backend.audit.AuditLogService;
+import com.example.backend.auth.OrganizationEntity;
+import com.example.backend.auth.OrganizationRepository;
 import com.example.backend.auth.SessionCookieFilter;
 import com.example.backend.auth.SessionService;
 import com.example.backend.projects.ProjectEntity;
@@ -15,6 +17,8 @@ import com.example.backend.projects.ProjectRepository;
 import com.example.backend.storage.ChunkedAesGcmService;
 import com.example.backend.storage.KeyManagementService;
 import com.example.backend.storage.LocalStorageService;
+import com.example.backend.auth.UserEntity;
+import com.example.backend.auth.UserRepository;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
 import java.io.InputStream;
@@ -29,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.Optional;
 import org.springframework.core.io.Resource;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -54,6 +59,7 @@ import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBo
 public class DocumentTransferController {
 
     private static final String CORRELATION_HEADER = "X-Correlation-ID";
+    private static final long GCM_OVERHEAD_BUFFER_BYTES = 64L * 1024L;
 
     private final DocumentRepository documentRepository;
     private final DocumentVersionRepository versionRepository;
@@ -61,12 +67,41 @@ public class DocumentTransferController {
     private final KeyManagementService keyManagementService;
     private final ChunkedAesGcmService chunkedAesGcmService;
     private final ProjectRepository projectRepository;
+    private final OrganizationRepository organizationRepository;
     private final SessionService sessionService;
     private final AccessScopeService accessScopeService;
     private final DocumentShareRepository documentShareRepository;
     private final UserRoleRepository userRoleRepository;
     private final RoleRepository roleRepository;
     private final AuditLogService auditLogService;
+    private final UserRepository userRepository;
+    private Optional<UUID> findSponsorOrganizationId(UUID userId) {
+        if (userId == null) {
+                return Optional.empty();
+        }
+        return userRepository.findById(userId)
+                .map(UserEntity::getSponsorUserId)
+                .flatMap(userRepository::findById)
+                .map(UserEntity::getOrganizationId);
+        }
+
+    private UUID resolveQuotaOrganizationId(
+                SessionService.AuthenticatedSession session,
+                UUID projectOrgId) {
+        if (session == null) {
+                return projectOrgId;
+        }
+        if (!isExternalUser(session.userId())) {
+                return projectOrgId != null ? projectOrgId : session.organizationId();
+        }
+
+        UUID sponsorOrgId = findSponsorOrganizationId(session.userId()).orElse(null);
+        if (sponsorOrgId != null) {
+                return sponsorOrgId;
+        }
+
+        return projectOrgId != null ? projectOrgId : session.organizationId();
+        }
 
     public DocumentTransferController(
             DocumentRepository documentRepository,
@@ -75,24 +110,28 @@ public class DocumentTransferController {
             KeyManagementService keyManagementService,
             ChunkedAesGcmService chunkedAesGcmService,
             ProjectRepository projectRepository,
+            OrganizationRepository organizationRepository,
             SessionService sessionService,
             AccessScopeService accessScopeService,
             DocumentShareRepository documentShareRepository,
             UserRoleRepository userRoleRepository,
             RoleRepository roleRepository,
-            AuditLogService auditLogService) {
+            AuditLogService auditLogService,
+            UserRepository userRepository) {
         this.documentRepository = documentRepository;
         this.versionRepository = versionRepository;
         this.storageService = storageService;
         this.keyManagementService = keyManagementService;
         this.chunkedAesGcmService = chunkedAesGcmService;
         this.projectRepository = projectRepository;
+        this.organizationRepository = organizationRepository;
         this.sessionService = sessionService;
         this.accessScopeService = accessScopeService;
         this.documentShareRepository = documentShareRepository;
         this.userRoleRepository = userRoleRepository;
         this.roleRepository = roleRepository;
         this.auditLogService = auditLogService;
+        this.userRepository = userRepository;
     }
 
     public record DocumentSummaryDto(
@@ -125,14 +164,12 @@ public class DocumentTransferController {
 
         Map<UUID, DocumentSummaryDto> merged = new LinkedHashMap<>();
 
-        // 1. Owned documents
         List<DocumentEntity> ownedDocs =
                 documentRepository.findAllByOwnerUserIdOrderByCreatedAtDesc(session.userId());
         for (DocumentEntity doc : ownedDocs) {
             merged.put(doc.getId(), toSummaryDto(doc, false, "OWNER"));
         }
 
-        // 2. Active, non-expired shared documents (DOCUMENT, FOLDER, or PROJECT scope)
         OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
         List<DocumentShareEntity> activeShares =
                 documentShareRepository.findActiveSharesForUser(session.userId(), now);
@@ -237,19 +274,20 @@ public class DocumentTransferController {
 
         if (file == null || file.isEmpty()) {
             auditLogService.record(
-                    session.userId(),
-                    session.email(),
-                    actorRoles,
-                    request,
-                    "DOCUMENT_UPLOADED",
-                    "FAILED",
-                    "FILE",
-                    null,
-                    traceId,
+                    session.userId(), session.email(), actorRoles, request,
+                    "DOCUMENT_UPLOADED", "FAILED", "FILE", null, traceId,
                     "Uploaded file must not be empty");
             return ResponseEntity.badRequest()
                     .header(CORRELATION_HEADER, traceId)
                     .body(Map.of("message", "Uploaded file must not be empty"));
+        }
+
+        UUID tenantOrgId = resolveQuotaOrganizationId(session, null);
+        long reservedBytes = estimateReservedBytes(file.getSize());
+        ResponseEntity<?> quotaRejection = reserveQuotaOrReject(
+                tenantOrgId, reservedBytes, session, actorRoles, request, traceId, file.getOriginalFilename(), null);
+        if (quotaRejection != null) {
+            return quotaRejection;
         }
 
         String rawName = file.getOriginalFilename();
@@ -281,16 +319,10 @@ public class DocumentTransferController {
             }
             wrapped = keyManagementService.wrapDek(dek, aadBytes);
         } catch (IOException ex) {
+            releaseReservedStorage(tenantOrgId, reservedBytes);
             auditLogService.record(
-                    session.userId(),
-                    session.email(),
-                    actorRoles,
-                    request,
-                    "DOCUMENT_UPLOADED",
-                    "FAILED",
-                    "FILE",
-                    docId.toString(),
-                    traceId,
+                    session.userId(), session.email(), actorRoles, request,
+                    "DOCUMENT_UPLOADED", "FAILED", "FILE", docId.toString(), traceId,
                     "Failed to encrypt and store file=" + cleanFilename);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                     .header(CORRELATION_HEADER, traceId)
@@ -298,6 +330,8 @@ public class DocumentTransferController {
         } finally {
             Arrays.fill(dek, (byte) 0);
         }
+
+        reconcileReservedStorage(tenantOrgId, reservedBytes, encResult.ciphertextSizeBytes());
 
         boolean isExternalUploader = isExternalUser(session.userId());
 
@@ -338,30 +372,15 @@ public class DocumentTransferController {
         }
 
         auditLogService.record(
-                session.userId(),
-                session.email(),
-                actorRoles,
-                request,
-                "DOCUMENT_UPLOADED",
-                "SUCCESS",
-                "FILE",
-                doc.getId().toString(),
-                traceId,
-                "fileName=" + cleanFilename + ", status=" + doc.getStatus() + ", sizeBytes=" + version.getSizeBytes());
+                session.userId(), session.email(), actorRoles, request,
+                "DOCUMENT_UPLOADED", "SUCCESS", "FILE", doc.getId().toString(), traceId,
+                "fileName=" + cleanFilename + ", status=" + doc.getStatus()
+                        + ", ciphertextBytes=" + version.getCiphertextSizeBytes());
 
         DocumentSummaryDto body = new DocumentSummaryDto(
-                doc.getId(),
-                doc.getProjectId(),
-                doc.getTitle(),
-                doc.getOriginalFilename(),
-                doc.getRelativePath(),
-                doc.getClassification(),
-                version.getSizeBytes(),
-                version.getMimeType(),
-                doc.getStatus(),
-                doc.getCreatedAt(),
-                false,
-                "OWNER");
+                doc.getId(), doc.getProjectId(), doc.getTitle(), doc.getOriginalFilename(),
+                doc.getRelativePath(), doc.getClassification(), version.getSizeBytes(),
+                version.getMimeType(), doc.getStatus(), doc.getCreatedAt(), false, "OWNER");
 
         return ResponseEntity.status(HttpStatus.CREATED)
                 .header(CORRELATION_HEADER, traceId)
@@ -388,57 +407,29 @@ public class DocumentTransferController {
         DocumentEntity doc = documentRepository.findById(id).orElse(null);
         if (doc == null) {
             auditLogService.record(
-                    session.userId(),
-                    session.email(),
-                    actorRoles,
-                    request,
-                    "FILE_DOWNLOADED",
-                    "FAILED",
-                    "FILE",
-                    id.toString(),
-                    traceId,
+                    session.userId(), session.email(), actorRoles, request,
+                    "FILE_DOWNLOADED", "FAILED", "FILE", id.toString(), traceId,
                     "Document not found");
-            return ResponseEntity.notFound()
-                    .header(CORRELATION_HEADER, traceId)
-                    .build();
+            return ResponseEntity.notFound().header(CORRELATION_HEADER, traceId).build();
         }
 
-        boolean isOwner = doc.getOwnerUserId() != null
-                && doc.getOwnerUserId().equals(session.userId());
+        boolean isOwner = doc.getOwnerUserId() != null && doc.getOwnerUserId().equals(session.userId());
         boolean canAccess = accessScopeService.canAccessDocument(session.userId(), id);
 
         if (!canAccess) {
             auditLogService.record(
-                    session.userId(),
-                    session.email(),
-                    actorRoles,
-                    request,
-                    "FILE_DOWNLOADED",
-                    "FAILED",
-                    "FILE",
-                    doc.getId().toString(),
-                    traceId,
+                    session.userId(), session.email(), actorRoles, request,
+                    "FILE_DOWNLOADED", "FAILED", "FILE", doc.getId().toString(), traceId,
                     "Forbidden download for fileName=" + doc.getOriginalFilename());
-            return ResponseEntity.status(HttpStatus.FORBIDDEN)
-                    .header(CORRELATION_HEADER, traceId)
-                    .build();
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).header(CORRELATION_HEADER, traceId).build();
         }
 
         if (!isOwner && !"AVAILABLE".equalsIgnoreCase(doc.getStatus())) {
             auditLogService.record(
-                    session.userId(),
-                    session.email(),
-                    actorRoles,
-                    request,
-                    "FILE_DOWNLOADED",
-                    "FAILED",
-                    "FILE",
-                    doc.getId().toString(),
-                    traceId,
+                    session.userId(), session.email(), actorRoles, request,
+                    "FILE_DOWNLOADED", "FAILED", "FILE", doc.getId().toString(), traceId,
                     "Blocked download; status=" + doc.getStatus());
-            return ResponseEntity.status(HttpStatus.FORBIDDEN)
-                    .header(CORRELATION_HEADER, traceId)
-                    .build();
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).header(CORRELATION_HEADER, traceId).build();
         }
 
         DocumentVersionEntity version = versionRepository
@@ -446,31 +437,15 @@ public class DocumentTransferController {
                 .orElse(null);
         if (version == null) {
             auditLogService.record(
-                    session.userId(),
-                    session.email(),
-                    actorRoles,
-                    request,
-                    "FILE_DOWNLOADED",
-                    "FAILED",
-                    "FILE",
-                    doc.getId().toString(),
-                    traceId,
+                    session.userId(), session.email(), actorRoles, request,
+                    "FILE_DOWNLOADED", "FAILED", "FILE", doc.getId().toString(), traceId,
                     "No version found for fileName=" + doc.getOriginalFilename());
-            return ResponseEntity.notFound()
-                    .header(CORRELATION_HEADER, traceId)
-                    .build();
+            return ResponseEntity.notFound().header(CORRELATION_HEADER, traceId).build();
         }
 
         auditLogService.record(
-                session.userId(),
-                session.email(),
-                actorRoles,
-                request,
-                "FILE_DOWNLOADED",
-                "SUCCESS",
-                "FILE",
-                doc.getId().toString(),
-                traceId,
+                session.userId(), session.email(), actorRoles, request,
+                "FILE_DOWNLOADED", "SUCCESS", "FILE", doc.getId().toString(), traceId,
                 "fileName=" + doc.getOriginalFilename() + ", versionNo=" + version.getVersionNo());
 
         String safeFilename = doc.getOriginalFilename().replace("\"", "_");
@@ -486,25 +461,19 @@ public class DocumentTransferController {
             };
             return ResponseEntity.ok()
                     .header(CORRELATION_HEADER, traceId)
-                    .header(
-                            HttpHeaders.CONTENT_DISPOSITION,
-                            "attachment; filename=\"" + safeFilename + "\"")
+                    .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + safeFilename + "\"")
                     .contentType(mediaType)
                     .contentLength(version.getSizeBytes())
                     .body(legacyBody);
         }
 
-        String versionContextAad = buildVersionContextAad(
-                doc.getId(), version.getId(), version.getVersionNo());
+        String versionContextAad = buildVersionContextAad(doc.getId(), version.getId(), version.getVersionNo());
         byte[] aadBytes = versionContextAad.getBytes(StandardCharsets.UTF_8);
 
         StreamingResponseBody streamBody = outputStream -> {
             byte[] dek = keyManagementService.unwrapDek(
-                    version.getWrappedDek(),
-                    version.getKekKeyId(),
-                    version.getDekWrapAlg(),
-                    version.getDekWrapIv(),
-                    aadBytes);
+                    version.getWrappedDek(), version.getKekKeyId(),
+                    version.getDekWrapAlg(), version.getDekWrapIv(), aadBytes);
             try (InputStream cipherIn = storageService.loadAsResource(version.getStorageKey()).getInputStream()) {
                 chunkedAesGcmService.decryptStream(
                         cipherIn, outputStream, dek, version.getBaseIv(), versionContextAad);
@@ -545,15 +514,8 @@ public class DocumentTransferController {
 
         if (file == null || file.isEmpty()) {
             auditLogService.record(
-                    session.userId(),
-                    session.email(),
-                    actorRoles,
-                    request,
-                    "PROJECT_DOCUMENT_UPLOADED",
-                    "FAILED",
-                    "PROJECT",
-                    projectId.toString(),
-                    traceId,
+                    session.userId(), session.email(), actorRoles, request,
+                    "PROJECT_DOCUMENT_UPLOADED", "FAILED", "PROJECT", projectId.toString(), traceId,
                     "Uploaded file must not be empty");
             return ResponseEntity.badRequest()
                     .header(CORRELATION_HEADER, traceId)
@@ -562,15 +524,8 @@ public class DocumentTransferController {
 
         if (!accessScopeService.canAccessProject(session.userId(), projectId)) {
             auditLogService.record(
-                    session.userId(),
-                    session.email(),
-                    actorRoles,
-                    request,
-                    "PROJECT_DOCUMENT_UPLOADED",
-                    "FAILED",
-                    "PROJECT",
-                    projectId.toString(),
-                    traceId,
+                    session.userId(), session.email(), actorRoles, request,
+                    "PROJECT_DOCUMENT_UPLOADED", "FAILED", "PROJECT", projectId.toString(), traceId,
                     "Project not found or access denied");
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .header(CORRELATION_HEADER, traceId)
@@ -580,24 +535,24 @@ public class DocumentTransferController {
         ProjectEntity project = projectRepository.findById(projectId).orElse(null);
         if (project == null) {
             auditLogService.record(
-                    session.userId(),
-                    session.email(),
-                    actorRoles,
-                    request,
-                    "PROJECT_DOCUMENT_UPLOADED",
-                    "FAILED",
-                    "PROJECT",
-                    projectId.toString(),
-                    traceId,
+                    session.userId(), session.email(), actorRoles, request,
+                    "PROJECT_DOCUMENT_UPLOADED", "FAILED", "PROJECT", projectId.toString(), traceId,
                     "Project not found");
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .header(CORRELATION_HEADER, traceId)
                     .body(Map.of("message", "Project not found."));
         }
 
+        UUID tenantOrgId = resolveQuotaOrganizationId(session, project.getOrganizationId());
+        long reservedBytes = estimateReservedBytes(file.getSize());
+        ResponseEntity<?> quotaRejection = reserveQuotaOrReject(
+                tenantOrgId, reservedBytes, session, actorRoles, request, traceId, file.getOriginalFilename(), projectId);
+        if (quotaRejection != null) {
+            return quotaRejection;
+        }
+
         String normalizedClassification = "CONFIDENTIAL".equalsIgnoreCase(classification)
-                ? "CONFIDENTIAL"
-                : "GENERAL";
+                ? "CONFIDENTIAL" : "GENERAL";
         int enforcedApprovals = "CONFIDENTIAL".equals(normalizedClassification) ? 2 : 1;
         if (requiredApprovals != null && requiredApprovals > enforcedApprovals) {
             enforcedApprovals = requiredApprovals;
@@ -605,11 +560,9 @@ public class DocumentTransferController {
 
         String rawName = file.getOriginalFilename();
         String cleanFilename = StringUtils.hasText(rawName)
-                ? StringUtils.cleanPath(rawName)
-                : "uploaded-file";
+                ? StringUtils.cleanPath(rawName) : "uploaded-file";
         String normalizedRelativePath = StringUtils.hasText(relativePath)
-                ? relativePath.trim().replace("\\", "/")
-                : cleanFilename;
+                ? relativePath.trim().replace("\\", "/") : cleanFilename;
 
         UUID docId = UUID.randomUUID();
         UUID versionId = UUID.randomUUID();
@@ -634,16 +587,10 @@ public class DocumentTransferController {
             }
             wrapped = keyManagementService.wrapDek(dek, aadBytes);
         } catch (IOException ex) {
+            releaseReservedStorage(tenantOrgId, reservedBytes);
             auditLogService.record(
-                    session.userId(),
-                    session.email(),
-                    actorRoles,
-                    request,
-                    "PROJECT_DOCUMENT_UPLOADED",
-                    "FAILED",
-                    "PROJECT",
-                    project.getId().toString(),
-                    traceId,
+                    session.userId(), session.email(), actorRoles, request,
+                    "PROJECT_DOCUMENT_UPLOADED", "FAILED", "PROJECT", project.getId().toString(), traceId,
                     "Failed to encrypt and store file=" + cleanFilename);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                     .header(CORRELATION_HEADER, traceId)
@@ -651,6 +598,8 @@ public class DocumentTransferController {
         } finally {
             Arrays.fill(dek, (byte) 0);
         }
+
+        reconcileReservedStorage(tenantOrgId, reservedBytes, encResult.ciphertextSizeBytes());
 
         boolean isExternalUploader = isExternalUser(session.userId());
 
@@ -699,33 +648,19 @@ public class DocumentTransferController {
         }
 
         auditLogService.record(
-                session.userId(),
-                session.email(),
-                actorRoles,
-                request,
-                "PROJECT_DOCUMENT_UPLOADED",
-                "SUCCESS",
-                "FILE",
-                doc.getId().toString(),
-                traceId,
-                "projectId=" + project.getId()
-                        + ", fileName=" + cleanFilename
-                        + ", classification=" + normalizedClassification
-                        + ", status=" + doc.getStatus());
+                session.userId(), session.email(), actorRoles, request,
+                "PROJECT_DOCUMENT_UPLOADED", "SUCCESS", "FILE", doc.getId().toString(), traceId,
+                "projectId=" + project.getId() + ", fileName=" + cleanFilename
+                        + ", classification=" + normalizedClassification + ", status=" + doc.getStatus());
 
         return ResponseEntity.status(HttpStatus.CREATED)
                 .header(CORRELATION_HEADER, traceId)
                 .body(Map.of(
-                        "id", doc.getId(),
-                        "projectId", doc.getProjectId(),
-                        "projectName", project.getName(),
-                        "fileName", doc.getOriginalFilename(),
-                        "relativePath", doc.getRelativePath(),
-                        "classification", doc.getClassification(),
-                        "requiredApprovals", doc.getRequiredApprovals(),
-                        "status", doc.getStatus(),
-                        "size", version.getSizeBytes(),
-                        "createdAt", doc.getCreatedAt()));
+                        "id", doc.getId(), "projectId", doc.getProjectId(),
+                        "projectName", project.getName(), "fileName", doc.getOriginalFilename(),
+                        "relativePath", doc.getRelativePath(), "classification", doc.getClassification(),
+                        "requiredApprovals", doc.getRequiredApprovals(), "status", doc.getStatus(),
+                        "size", version.getSizeBytes(), "createdAt", doc.getCreatedAt()));
     }
 
     @DeleteMapping("/{id}")
@@ -749,32 +684,16 @@ public class DocumentTransferController {
         DocumentEntity doc = documentRepository.findById(id).orElse(null);
         if (doc == null) {
             auditLogService.record(
-                    session.userId(),
-                    session.email(),
-                    actorRoles,
-                    request,
-                    "FILE_DELETED",
-                    "FAILED",
-                    "FILE",
-                    id.toString(),
-                    traceId,
+                    session.userId(), session.email(), actorRoles, request,
+                    "FILE_DELETED", "FAILED", "FILE", id.toString(), traceId,
                     "Document not found");
-            return ResponseEntity.notFound()
-                    .header(CORRELATION_HEADER, traceId)
-                    .build();
+            return ResponseEntity.notFound().header(CORRELATION_HEADER, traceId).build();
         }
 
         if (doc.getOwnerUserId() != null && !doc.getOwnerUserId().equals(session.userId())) {
             auditLogService.record(
-                    session.userId(),
-                    session.email(),
-                    actorRoles,
-                    request,
-                    "FILE_DELETED",
-                    "FAILED",
-                    "FILE",
-                    doc.getId().toString(),
-                    traceId,
+                    session.userId(), session.email(), actorRoles, request,
+                    "FILE_DELETED", "FAILED", "FILE", doc.getId().toString(), traceId,
                     "Forbidden delete for fileName=" + doc.getOriginalFilename());
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .header(CORRELATION_HEADER, traceId)
@@ -784,28 +703,101 @@ public class DocumentTransferController {
         String deletedName = doc.getOriginalFilename();
         UUID deletedProjectId = doc.getProjectId();
 
+        UUID projectOrgId = resolveDeleteTenantOrgId(deletedProjectId, null);
+        UUID tenantOrgId = resolveQuotaOrganizationId(session, projectOrgId);
+
+        // Edge cases when the sponsor changed.
+        // UUID projectOrgId = resolveDeleteTenantOrgId(deletedProjectId, null);
+        // UUID tenantOrgId = doc.getBillingOrganizationId() != null
+        //         ? doc.getBillingOrganizationId()
+        //         : resolveQuotaOrganizationId(session, projectOrgId);
+
         doc.setCurrentVersionId(null);
         documentRepository.saveAndFlush(doc);
 
         List<DocumentVersionEntity> versions = versionRepository.findAllByDocumentId(doc.getId());
+        long releasedBytes = versions.stream()
+                .mapToLong(v -> v.getCiphertextSizeBytes() > 0 ? v.getCiphertextSizeBytes() : v.getSizeBytes())
+                .sum();
+
         versionRepository.deleteAll(versions);
         documentRepository.delete(doc);
+        releaseReservedStorage(tenantOrgId, releasedBytes);
 
         auditLogService.record(
-                session.userId(),
-                session.email(),
-                actorRoles,
-                request,
-                "FILE_DELETED",
-                "SUCCESS",
-                "FILE",
-                id.toString(),
-                traceId,
-                "fileName=" + deletedName + ", projectId=" + deletedProjectId);
+                session.userId(), session.email(), actorRoles, request,
+                "FILE_DELETED", "SUCCESS", "FILE", id.toString(), traceId,
+                "fileName=" + deletedName + ", projectId=" + deletedProjectId + ", releasedBytes=" + releasedBytes);
 
-        return ResponseEntity.noContent()
+        return ResponseEntity.noContent().header(CORRELATION_HEADER, traceId).build();
+    }
+
+    private long estimateReservedBytes(long fileSize) {
+        return Math.max(0L, fileSize) + GCM_OVERHEAD_BUFFER_BYTES;
+    }
+
+    private ResponseEntity<?> reserveQuotaOrReject(
+            UUID orgId,
+            long reservedBytes,
+            SessionService.AuthenticatedSession session,
+            List<String> actorRoles,
+            HttpServletRequest request,
+            String traceId,
+            String filename,
+            UUID projectId) {
+        if (orgId == null) {
+            return null;
+        }
+        int updated = organizationRepository.tryReserveStorage(orgId, reservedBytes);
+        if (updated > 0) {
+            return null;
+        }
+
+        OrganizationEntity org = organizationRepository.findById(orgId).orElse(null);
+        Long quotaBytes = org != null ? org.getStorageQuotaBytes() : null;
+        long usedBytes = org != null ? org.getStorageUsedBytes() : 0L;
+
+        auditLogService.record(
+                session.userId(), session.email(), actorRoles, request,
+                "UPLOAD_QUOTA_EXCEEDED", "FAILED", "TENANT", orgId.toString(), traceId,
+                "fileName=" + filename + ", projectId=" + projectId
+                        + ", reservedBytes=" + reservedBytes
+                        + ", usedBytes=" + usedBytes + ", quotaBytes=" + quotaBytes);
+
+        return ResponseEntity.status(HttpStatus.CONFLICT)
                 .header(CORRELATION_HEADER, traceId)
-                .build();
+                .body(Map.of(
+                        "message", "Upload blocked: unit storage quota exceeded.",
+                        "organizationId", orgId,
+                        "storageUsedBytes", usedBytes,
+                        "storageQuotaBytes", quotaBytes));
+    }
+
+    private void reconcileReservedStorage(UUID orgId, long reservedBytes, long actualBytes) {
+        if (orgId == null) {
+            return;
+        }
+        long diff = actualBytes - reservedBytes;
+        if (diff > 0) {
+            organizationRepository.tryReserveStorage(orgId, diff);
+        } else if (diff < 0) {
+            organizationRepository.releaseStorage(orgId, -diff);
+        }
+    }
+
+    private void releaseReservedStorage(UUID orgId, long bytes) {
+        if (orgId != null && bytes > 0) {
+            organizationRepository.releaseStorage(orgId, bytes);
+        }
+    }
+
+    private UUID resolveDeleteTenantOrgId(UUID projectId, UUID fallbackOrgId) {
+        if (projectId == null) {
+            return fallbackOrgId;
+        }
+        return projectRepository.findById(projectId)
+                .map(ProjectEntity::getOrganizationId)
+                .orElse(fallbackOrgId);
     }
 
     private List<String> rolesForUser(UUID userId) {

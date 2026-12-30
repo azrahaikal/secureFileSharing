@@ -214,10 +214,10 @@ public class OnboardingController {
                     .body(Map.of("message", "Valid email and password (min 12 chars) are required."));
         }
 
-        long currentAdminCount = userRoleRepository.countActiveUsersWithRole("INTERNAL_ADMIN");
+        long currentAdminCount = userRoleRepository.countActiveUsersWithRole("SUPER_ADMIN");
         if (currentAdminCount >= MAX_INTERNAL_ADMINS) {
             return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(Map.of("message", "Registration failed: maximum of 2 INTERNAL_ADMIN accounts already reached."));
+                    .body(Map.of("message", "Registration failed: maximum of 2 SUPER_ADMIN accounts already reached."));
         }
 
         String normalizedEmail = req.email().trim().toLowerCase();
@@ -226,8 +226,8 @@ public class OnboardingController {
                     .body(Map.of("message", "An account with this email already exists."));
         }
 
-        RoleEntity adminRole = roleRepository.findByCode("INTERNAL_ADMIN")
-                .orElseThrow(() -> new IllegalStateException("INTERNAL_ADMIN role not seeded"));
+        RoleEntity adminRole = roleRepository.findByCode("SUPER_ADMIN")
+                .orElseThrow(() -> new IllegalStateException("SUPER_ADMIN role not seeded"));
 
         OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
 
@@ -284,11 +284,11 @@ public class OnboardingController {
         return ResponseEntity.status(HttpStatus.CREATED).body(Map.of(
                 "userId", userId,
                 "email", normalizedEmail,
-                "role", "INTERNAL_ADMIN",
+                "role", "SUPER_ADMIN",
                 "organizationId", internalOrg.getId(),
                 "totpSecret", totpSecret,
                 "otpauthUri", totpService.buildOtpAuthUri("SecureFileSharingPortal", normalizedEmail, totpSecret),
-                "message", "INTERNAL_ADMIN account created. Enroll TOTP secret in your authenticator app before login."));
+                "message", "SUPER_ADMIN account created. Enroll TOTP secret in your authenticator app before login."));
     }
 
     @GetMapping("/users/internal-sponsors")
@@ -299,8 +299,8 @@ public class OnboardingController {
         if (session == null) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("message", "Authentication required."));
         }
-        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN")) {
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "Only INTERNAL_ADMIN can access this resource."));
+        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN") && !userRoleRepository.userHasRole(session.userId(), "SUPER_ADMIN")) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "Only INTERNAL_ADMIN or SUPER_ADMIN can access this resource."));
         }
 
         List<InternalSponsorDto> sponsors = userRepository.findAll().stream()
@@ -338,12 +338,12 @@ public class OnboardingController {
                 ? req.roleCode().trim().toUpperCase(Locale.ROOT)
                 : "INTERNAL_USER";
 
-        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN")) {
+        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN") && !userRoleRepository.userHasRole(session.userId(), "SUPER_ADMIN")) {
             auditLogService.record(
                     session.userId(), session.email(), actorRoles, request,
                     "USER_INVITED", "FAILED", "USER_INVITATION", null, corrId,
                     "Forbidden invite attempt for email=" + attemptedEmail + ", role=" + attemptedRole);
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "Only INTERNAL_ADMIN can invite users."));
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "Only INTERNAL_ADMIN or SUPER_ADMIN can invite users."));
         }
         if (req == null || !StringUtils.hasText(req.email())) {
             auditLogService.record(
@@ -354,7 +354,7 @@ public class OnboardingController {
         }
 
         String targetRole = attemptedRole;
-        if ("INTERNAL_ADMIN".equals(targetRole)) {
+        if ("INTERNAL_ADMIN".equals(targetRole) || "SUPER_ADMIN".equals(targetRole)) {
             auditLogService.record(
                     session.userId(), session.email(), actorRoles, request,
                     "USER_INVITED", "FAILED", "USER_INVITATION", null, corrId,
@@ -535,9 +535,9 @@ public class OnboardingController {
                     .body(Map.of("message", "Authentication required."));
         }
         List<String> actorRoles = rolesForUser(session.userId());
-        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN")) {
+        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN") && !userRoleRepository.userHasRole(session.userId(), "SUPER_ADMIN")) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
-                    .body(Map.of("message", "Only INTERNAL_ADMIN can update external accounts."));
+                    .body(Map.of("message", "Only INTERNAL_ADMIN or SUPER_ADMIN can update external accounts."));
         }
 
         UserEntity target = userRepository.findById(userId).orElse(null);
@@ -650,9 +650,9 @@ public class OnboardingController {
                     .body(Map.of("message", "Authentication required."));
         }
         List<String> actorRoles = rolesForUser(session.userId());
-        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN")) {
+        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN") && !userRoleRepository.userHasRole(session.userId(), "SUPER_ADMIN")) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
-                    .body(Map.of("message", "Only INTERNAL_ADMIN can update internal accounts."));
+                    .body(Map.of("message", "Only INTERNAL_ADMIN or SUPER_ADMIN can update internal accounts."));
         }
 
         UserEntity target = userRepository.findById(userId).orElse(null);
@@ -737,9 +737,9 @@ public class OnboardingController {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(Map.of("message", "Authentication required."));
         }
-        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN")) {
+        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN") && !userRoleRepository.userHasRole(session.userId(), "SUPER_ADMIN")) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
-                    .body(Map.of("message", "Only INTERNAL_ADMIN can view registered accounts."));
+                    .body(Map.of("message", "Only INTERNAL_ADMIN or SUPER_ADMIN can view registered accounts."));
         }
 
         String normalizedScope = scope.trim().toUpperCase(Locale.ROOT);

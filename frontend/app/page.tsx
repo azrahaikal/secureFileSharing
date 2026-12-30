@@ -635,7 +635,8 @@ export default function HomePage() {
   const totalExplorerRows = subfolders.length + directFiles.length;
   const canApprove =
     currentUser?.roles?.includes("APPROVER") ||
-    currentUser?.roles?.includes("INTERNAL_ADMIN");
+    currentUser?.roles?.includes("INTERNAL_ADMIN") ||
+    currentUser?.roles?.includes("SUPER_ADMIN");
 
   return (
     <div className="min-h-screen bg-gray-50 text-gray-900">
@@ -650,7 +651,7 @@ export default function HomePage() {
             </p>
           </div>
           <div className="flex items-center gap-4">
-            {currentUser?.roles?.includes("INTERNAL_ADMIN") ? (
+            {currentUser?.roles?.includes("INTERNAL_ADMIN") || currentUser?.roles?.includes("SUPER_ADMIN") ? (
             <Link
               href="/admin/onboarding"
               className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-sm font-medium text-indigo-700 hover:bg-indigo-100"
