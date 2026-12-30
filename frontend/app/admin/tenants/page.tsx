@@ -232,7 +232,7 @@ export default function AdminTenantsPage() {
                 <thead className="bg-gray-50 text-left text-xs font-semibold uppercase tracking-wider text-gray-500">
                   <tr>
                     <th className="px-4 py-3">Unit</th>
-                    <th className="px-4 py-3">Status</th>
+                    {/* <th className="px-4 py-3">Status</th> */}
                     <th className="px-4 py-3">Used</th>
                     <th className="px-4 py-3">Utilization</th>
                     <th className="px-4 py-3">Quota (GB)</th>
@@ -252,7 +252,7 @@ export default function AdminTenantsPage() {
                     return (
                       <tr key={unit.organizationId}>
                         <td className="px-4 py-3 font-medium text-gray-900">{unit.name}</td>
-                        <td className="px-4 py-3">
+                        {/* <td className="px-4 py-3">
                           <span
                             className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-medium ${
                               isBlocked
@@ -262,7 +262,7 @@ export default function AdminTenantsPage() {
                           >
                             {isBlocked ? "INACTIVE" : unit.status}
                           </span>
-                        </td>
+                        </td> */}
                         <td className="px-4 py-3 tabular-nums">
                         {unit.storageQuotaBytes == null || unit.storageQuotaBytes === 0 ? (
                           "N/A"
@@ -274,7 +274,7 @@ export default function AdminTenantsPage() {
                       </td>
                         <td className="px-4 py-3">
                           {unit.storageQuotaBytes === null || unit.storageQuotaBytes === 0 ? (
-                            <span className="text-xs text-gray-500">No cap</span>
+                            <span className="text-xs text-gray-500">N/A</span>
                           ) : (
                             <div className="flex items-center gap-2">
                               <div className="h-2 w-28 overflow-hidden rounded-full bg-gray-200">
