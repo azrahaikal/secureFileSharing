@@ -149,7 +149,7 @@ public class ShareAndApprovalController {
                 return ResponseEntity.status(HttpStatus.NOT_FOUND)
                         .body(Map.of("message", "Document not found."));
             }
-            if (!actorId.equals(doc.ownerUserId()) && !hasRole(actorId, "INTERNAL_ADMIN")) {
+            if (!actorId.equals(doc.ownerUserId())) {
                 auditLogService.record(
                         actorId, session.email(), actorRoles, request,
                         "SHARE_REQUESTED", "FAILED", "DOCUMENT", resolvedDocumentId.toString(), corrId,
@@ -333,7 +333,7 @@ public class ShareAndApprovalController {
                     .body(Map.of("message", "Share not found."));
         }
 
-        if (!actorId.equals(share.getOwnerUserId()) && !hasRole(actorId, "INTERNAL_ADMIN")) {
+        if (!actorId.equals(share.getOwnerUserId())) {
             auditLogService.record(
                     actorId, session.email(), actorRoles, request,
                     "SHARE_REVOKED", "FAILED", "SHARE", share.getId().toString(), corrId,
@@ -382,7 +382,7 @@ public class ShareAndApprovalController {
         }
         UUID actorId = session.userId();
 
-        if (!hasRole(actorId, "APPROVER") && !hasRole(actorId, "INTERNAL_ADMIN") && !hasRole(actorId, "SUPER_ADMIN")) {
+        if (!hasRole(actorId, "APPROVER") && !hasRole(actorId, "SUPER_ADMIN")) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .body(Map.of("message", "APPROVER role required."));
         }
@@ -457,7 +457,7 @@ public class ShareAndApprovalController {
         UUID actorId = session.userId();
         List<String> actorRoles = rolesForUser(actorId);
 
-        if (!hasRole(actorId, "APPROVER") && !hasRole(actorId, "INTERNAL_ADMIN") && !hasRole(actorId, "SUPER_ADMIN")) {
+        if (!hasRole(actorId, "APPROVER") && !hasRole(actorId, "SUPER_ADMIN")) {
             auditLogService.record(
                     actorId, session.email(), actorRoles, request,
                     "APPROVAL_DECIDED", "FAILED", "APPROVAL", approvalId.toString(), corrId,

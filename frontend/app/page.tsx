@@ -4,6 +4,7 @@ import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useSta
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { createCorrelationId, getApiBaseUrl } from "../services/api";
+import { fetchCurrentUser, useCurrentUser } from "../hooks/useCurrentUser";
 import { ShareModal, type ShareScope } from "@/components/ShareModal";
 
 type ActiveTab = "owned" | "shared";
@@ -46,14 +47,6 @@ interface SubfolderEntry {
   totalBytes: number;
   latestCreatedAt?: string;
   documents: DocumentItem[];
-}
-
-interface CurrentUser {
-  userId: string;
-  username: string;
-  email: string;
-  organizationId?: string;
-  roles?: string[];
 }
 
 const CLASSIFICATION_POLICY: Record<
@@ -122,7 +115,7 @@ export default function HomePage() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
+  const { user: currentUser, setUser: setCurrentUser } = useCurrentUser();
   const [projects, setProjects] = useState<ProjectItem[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
 
@@ -157,27 +150,15 @@ export default function HomePage() {
   const loadWorkspace = useCallback(async () => {
     setError(null);
     try {
-      const meResponse = await fetch(`${getApiBaseUrl()}/auth/me`, {
-        headers: {
-          "X-Correlation-ID": createCorrelationId(),
-        },
-        credentials: "include",
-      });
-
-      if (meResponse.status === 401) {
+      const meResult = await fetchCurrentUser();
+      if (meResult.status === "unauthenticated") {
         router.replace("/login");
         return;
       }
-
-      if (meResponse.ok) {
-        const meData = await meResponse.json();
-        setCurrentUser({
-          userId: String(meData.userId ?? ""),
-          username: String(meData.username || meData.email || "User"),
-          email: String(meData.email ?? ""),
-          organizationId: meData.organizationId ? String(meData.organizationId) : undefined,
-          roles: Array.isArray(meData.roles) ? meData.roles.map(String) : [],
-        });
+      if (meResult.status === "authenticated") {
+        setCurrentUser(meResult.user);
+      } else {
+        setError(meResult.message);
       }
 
       const [projectsResponse, docsResponse] = await Promise.all([
@@ -236,7 +217,7 @@ export default function HomePage() {
     } finally {
       setLoading(false);
     }
-  }, [router]);
+  }, [router, setCurrentUser]);
 
   useEffect(() => {
     void loadWorkspace();
@@ -633,10 +614,6 @@ export default function HomePage() {
   const activePolicy = CLASSIFICATION_POLICY[classification];
   const hasProjects = projects.length > 0;
   const totalExplorerRows = subfolders.length + directFiles.length;
-  const canApprove =
-    currentUser?.roles?.includes("APPROVER") ||
-    currentUser?.roles?.includes("INTERNAL_ADMIN") ||
-    currentUser?.roles?.includes("SUPER_ADMIN");
 
   return (
     <div className="min-h-screen bg-gray-50 text-gray-900">
@@ -651,21 +628,22 @@ export default function HomePage() {
             </p>
           </div>
           <div className="flex items-center gap-4">
-            {currentUser?.roles?.includes("INTERNAL_ADMIN") || currentUser?.roles?.includes("SUPER_ADMIN") ? (
-            <Link
-              href="/admin/onboarding"
-              className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-sm font-medium text-indigo-700 hover:bg-indigo-100"
-            >
-              Admin Console
-            </Link>
-              ) : currentUser?.roles?.includes("APPROVER") ? (
-                <Link
-                  href="/admin/approvals"
-                  className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-sm font-medium text-blue-700 hover:bg-blue-100"
-                >
-                  Approvals
-                </Link>
-              ) : null}
+            {currentUser?.roles?.includes("INTERNAL_ADMIN") ||
+            currentUser?.roles?.includes("SUPER_ADMIN") ? (
+              <Link
+                href="/admin/onboarding"
+                className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-sm font-medium text-indigo-700 hover:bg-indigo-100"
+              >
+                Admin Console
+              </Link>
+            ) : currentUser?.roles?.includes("APPROVER") ? (
+              <Link
+                href="/admin/approvals"
+                className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-sm font-medium text-blue-700 hover:bg-blue-100"
+              >
+                Approvals
+              </Link>
+            ) : null}
 
             <div className="text-right">
               <p className="text-sm font-medium text-gray-900">

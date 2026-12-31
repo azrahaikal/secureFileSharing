@@ -30,6 +30,7 @@ import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import java.util.Comparator;
 
 @RestController
 @RequestMapping("/api/v1/tenants")
@@ -100,9 +101,14 @@ public class TenantQuotaController {
                     .body(Map.of("message", "Only SUPER_ADMIN can view tenant storage quotas."));
         }
 
-        List<OrganizationEntity> orgs = includeExternal
-                ? organizationRepository.findAll()
-                : organizationRepository.findAllByTypeOrderByNameAsc("INTERNAL");
+        // List<OrganizationEntity> orgs = includeExternal
+        //         ? organizationRepository.findAll()
+        //         : organizationRepository.findAllByTypeOrderByNameAsc("INTERNAL");
+
+        List<OrganizationEntity> orgs = organizationRepository.findAll().stream()
+                .filter(org -> includeExternal || "INTERNAL".equalsIgnoreCase(org.getType()))
+                .sorted(Comparator.comparing(OrganizationEntity::getName, String.CASE_INSENSITIVE_ORDER))
+                .toList();
 
         List<TenantQuotaDto> body = orgs.stream()
                 .map(this::toDto)

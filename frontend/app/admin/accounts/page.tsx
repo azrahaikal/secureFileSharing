@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import AdminSubNav from "../../../components/AdminSubNav";
 import { createCorrelationId, getApiBaseUrl } from "../../../services/api";
+import { useCurrentUser } from "../../../hooks/useCurrentUser";
 
 type AccountScopeFilter = "ALL" | "INTERNAL" | "EXTERNAL";
 
@@ -85,6 +86,7 @@ function endOfDayTomorrowLocalIso(): string {
 }
 
 export default function AdminRegisteredAccountsPage() {
+  const { user: currentUser } = useCurrentUser();
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
   const [scopeFilter, setScopeFilter] = useState<AccountScopeFilter>("ALL");
   const [searchQuery, setSearchQuery] = useState<string>("");
@@ -134,6 +136,8 @@ export default function AdminRegisteredAccountsPage() {
     void loadAccounts();
   }, [loadAccounts]);
 
+  const isSuperAdmin = Boolean(currentUser?.roles?.includes("SUPER_ADMIN"));
+
   const filteredAccounts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return sortNewestFirst(accounts).filter((acct) => {
@@ -166,6 +170,7 @@ export default function AdminRegisteredAccountsPage() {
     chosenDateStr?: string
   ) {
     const userId = acct.userId;
+    const external = isExternalAccount(acct);
     setUpdatingUserId(userId);
     setFeedback(null);
     setError(null);
@@ -177,9 +182,7 @@ export default function AdminRegisteredAccountsPage() {
       } else if (action === "ACTIVATE") {
         body = {
           status: "ACTIVE",
-          ...(isExternalAccount(acct)
-            ? { accessExpiresAt: endOfDayTomorrowLocalIso() }
-            : {}),
+          ...(external ? { accessExpiresAt: endOfDayTomorrowLocalIso() } : {}),
         };
       } else {
         if (!chosenDateStr) {
@@ -294,6 +297,11 @@ export default function AdminRegisteredAccountsPage() {
                   const external = isExternalAccount(acct);
                   const isActive = acct.status === "ACTIVE";
                   const isPickerOpen = calendarTargetUserId === acct.userId;
+                  const isSelf = currentUser?.userId === acct.userId;
+                  const targetIsAdmin =
+                    acct.roleCode === "INTERNAL_ADMIN" ||
+                    acct.roleCode === "SUPER_ADMIN";
+                  const canDisable = !isSelf && (!targetIsAdmin || isSuperAdmin);
 
                   return (
                     <tr key={acct.userId} className="align-top">
@@ -373,7 +381,14 @@ export default function AdminRegisteredAccountsPage() {
                             )}
                             <button
                               type="button"
-                              disabled={updatingUserId === acct.userId}
+                              disabled={updatingUserId === acct.userId || !canDisable}
+                              title={
+                                isSelf
+                                  ? "You cannot disable your own account."
+                                  : targetIsAdmin && !isSuperAdmin
+                                    ? "Only SUPER_ADMIN can disable an admin account."
+                                    : undefined
+                              }
                               onClick={() => void handleLifecycleChange(acct, "DISABLE")}
                               className="whitespace-nowrap rounded border border-red-200 bg-red-50 px-2 py-1 text-[11px] font-medium text-red-700 hover:bg-red-100 disabled:opacity-50"
                             >

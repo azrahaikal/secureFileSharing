@@ -1,80 +1,131 @@
+
 "use client";
 
-import { useEffect, useState } from "react";
-import { usePathname, useRouter } from "next/navigation";
+import { ReactNode, useEffect, useMemo } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { createCorrelationId, getApiBaseUrl } from "../../services/api";
+import { useCurrentUser } from "../../hooks/useCurrentUser";
 
-export default function AdminLayout({
-  children,
-}: {
-  children: React.ReactNode;
-}) {
+type AccessStatus = "checking" | "authorized" | "denied";
+
+const ALLOWED_ADMIN_ROLES = new Set([
+  "INTERNAL_ADMIN",
+  "SUPER_ADMIN",
+  "APPROVER",
+]);
+
+export default function AdminLayout({ children }: { children: ReactNode }) {
   const router = useRouter();
-  const pathname = usePathname();
-  const [status, setStatus] = useState<"checking" | "authorized" | "denied">("checking");
-  const [detail, setDetail] = useState<string>("");
+  const { user: currentUser, setUser: setCurrentUser, loading, error, refresh } =
+    useCurrentUser();
 
-  useEffect(() => {
-    let active = true;
-
-    async function verifyAdmin() {
-      try {
-        const res = await fetch(`${getApiBaseUrl()}/auth/me`, {
-          headers: { "X-Correlation-ID": createCorrelationId() },
-          credentials: "include",
-        });
-
-        if (res.status === 401) {
-          if (active) router.replace("/login");
-          return;
-        }
-
-        if (!res.ok) {
-          if (active) {
-            setDetail(`/auth/me returned ${res.status}`);
-            setStatus("denied");
-          }
-          return;
-        }
-
-        const meData = await res.json();
-        const roles: string[] = Array.isArray(meData?.roles)
-          ? meData.roles.map((r: unknown) => String(r).toUpperCase())
-          : [];
-
-        const isAdmin = roles.includes("INTERNAL_ADMIN") || roles.includes("SUPER_ADMIN");
-        const isApprover = roles.includes("APPROVER");
-
-        if (!isAdmin && !isApprover) {
-          if (active) {
-            setDetail("You do not have permission to view this page.");
-            setStatus("denied");
-          }
-          return;
-        }
-
-        if (!isAdmin && isApprover && !pathname.startsWith("/admin/approvals")) {
-          if (active) router.replace("/admin/approvals");
-          return;
-        }
-
-        if (active) setStatus("authorized");
-      } catch (err) {
-        if (active) {
-          setDetail(err instanceof Error ? err.message : "Failed to verify session");
-          setStatus("denied");
-        }
-      }
+  const { status, detail } = useMemo<{ status: AccessStatus; detail: string }>(() => {
+    if (loading) {
+      return { status: "checking", detail: "" };
+    }
+    if (error) {
+      return { status: "denied", detail: error };
+    }
+    if (!currentUser) {
+      return { status: "checking", detail: "" };
     }
 
-    void verifyAdmin();
-    return () => {
-      active = false;
-    };
-  }, [router, pathname]);
+    const roles = currentUser.roles ?? [];
+    const hasAccess = roles.some((role) => ALLOWED_ADMIN_ROLES.has(role));
+    if (!hasAccess) {
+      return {
+        status: "denied",
+        detail: "Your account does not have permission to access admin routes.",
+      };
+    }
+
+    return { status: "authorized", detail: "" };
+  }, [currentUser, error, loading]);
+
+  useEffect(() => {
+    if (!loading && !error && !currentUser) {
+      router.replace("/login");
+    }
+  }, [currentUser, error, loading, router]);
+
+  useEffect(() => {
+    function handlePageShow(event: PageTransitionEvent) {
+      if (event.persisted) {
+        void refresh();
+      }
+    }
+    window.addEventListener("pageshow", handlePageShow);
+    return () => window.removeEventListener("pageshow", handlePageShow);
+  }, [refresh]);
+
+  async function handleLogout() {
+    setCurrentUser(null);
+    try {
+      await fetch(`${getApiBaseUrl()}/auth/logout`, {
+        method: "POST",
+        headers: {
+          "X-Correlation-ID": createCorrelationId(),
+        },
+        credentials: "include",
+      });
+    } finally {
+      window.location.replace("/login");
+    }
+  }
 
   return (
-    <div className="relative min-h-screen bg-gray-50">
+    <div className="relative min-h-screen bg-gray-50 text-gray-900">
+      {status === "authorized" && (
+        <header className="sticky top-0 z-30 border-b border-gray-200 bg-white">
+          <div className="mx-auto flex max-w-7xl items-center justify-between px-6 py-4">
+            <div>
+              <h1 className="text-lg font-semibold text-gray-900">
+                Secure File Sharing Portal
+              </h1>
+              <p className="text-xs text-gray-500">
+                Project-scoped workspaces and permission-driven document exchange
+              </p>
+            </div>
+            <div className="flex items-center gap-4">
+              {/* {currentUser?.roles?.includes("INTERNAL_ADMIN") ||
+              currentUser?.roles?.includes("SUPER_ADMIN") ? (
+                <Link
+                  href="/admin/onboarding"
+                  className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-sm font-medium text-indigo-700 hover:bg-indigo-100"
+                >
+                  Admin Console
+                </Link>
+              ) : currentUser?.roles?.includes("APPROVER") ? (
+                <Link
+                  href="/admin/approvals"
+                  className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-sm font-medium text-blue-700 hover:bg-blue-100"
+                >
+                  Approvals
+                </Link>
+              ) : null} */}
+
+              <div className="text-right">
+                <p className="text-sm font-medium text-gray-900">
+                  {currentUser?.username || "Signed-in User"}
+                </p>
+                {currentUser?.email && (
+                  <p className="text-xs text-gray-500">{currentUser.email}</p>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-200"
+              >
+                Sign out
+              </button>
+            </div>
+          </div>
+        </header>
+      )}
+
       {/* Always render children so Next.js doesn't drop the route segment */}
       <div className={status === "authorized" ? "" : "invisible pointer-events-none"}>
         {children}

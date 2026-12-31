@@ -69,4 +69,10 @@ public class OrganizationEntity {
     public void setStorageUsedBytes(long storageUsedBytes) {
         this.storageUsedBytes = storageUsedBytes;
     }
+
+    @Column(name = "owner_organization_id")
+    private UUID ownerOrganizationId;
+
+    public UUID getOwnerOrganizationId() { return ownerOrganizationId; }
+    public void setOwnerOrganizationId(UUID ownerOrganizationId) { this.ownerOrganizationId = ownerOrganizationId; }
 }

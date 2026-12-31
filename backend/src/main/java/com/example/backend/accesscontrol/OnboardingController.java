@@ -25,7 +25,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -106,13 +108,13 @@ public class OnboardingController {
             String password) {}
 
     public record CreateInviteRequest(
-        String email,
-        String roleCode,
-        UUID organizationId,
-        UUID sponsorOrganizationId,
-        UUID sponsorUserId,
-        OffsetDateTime accessExpiresAt,
-        OffsetDateTime reviewDueAt) {}
+            String email,
+            String roleCode,
+            UUID organizationId,
+            UUID sponsorOrganizationId,
+            UUID sponsorUserId,
+            OffsetDateTime accessExpiresAt,
+            OffsetDateTime reviewDueAt) {}
 
     public record InternalSponsorDto(
             UUID id,
@@ -193,6 +195,30 @@ public class OnboardingController {
                 .filter(Objects::nonNull)
                 .findFirst()
                 .orElse("UNKNOWN");
+    }
+
+    private boolean isTargetAdminOrSuperAdmin(UUID targetUserId) {
+        return userRoleRepository.userHasRole(targetUserId, "INTERNAL_ADMIN")
+                || userRoleRepository.userHasRole(targetUserId, "SUPER_ADMIN");
+    }
+
+    private boolean canInternalAdminManageTarget(
+            SessionService.AuthenticatedSession session,
+            UserEntity target,
+            String targetRole) {
+        if (session.organizationId() == null) {
+            return false;
+        }
+        if (session.organizationId().equals(target.getOrganizationId())) {
+            return true;
+        }
+        boolean isExternal = "CUSTOMER".equals(targetRole) || "VENDOR".equals(targetRole);
+        if (isExternal && target.getSponsorUserId() != null) {
+            return userRepository.findById(target.getSponsorUserId())
+                    .map(sponsor -> session.organizationId().equals(sponsor.getOrganizationId()))
+                    .orElse(false);
+        }
+        return false;
     }
 
     // 1. Secret-link registration for up to 2 INTERNAL_ADMIN accounts only
@@ -300,12 +326,18 @@ public class OnboardingController {
         if (session == null) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("message", "Authentication required."));
         }
-        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN") && !userRoleRepository.userHasRole(session.userId(), "SUPER_ADMIN")) {
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "Only INTERNAL_ADMIN or SUPER_ADMIN can access this resource."));
+        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN")
+                && !userRoleRepository.userHasRole(session.userId(), "SUPER_ADMIN")) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(Map.of("message", "Only INTERNAL_ADMIN or SUPER_ADMIN can access this resource."));
         }
+
+        boolean isSuperAdmin = userRoleRepository.userHasRole(session.userId(), "SUPER_ADMIN");
 
         List<InternalSponsorDto> sponsors = userRepository.findAll().stream()
                 .filter(u -> "ACTIVE".equals(u.getStatus()))
+                .filter(u -> isSuperAdmin
+                        || (session.organizationId() != null && session.organizationId().equals(u.getOrganizationId())))
                 .filter(u -> organizationRepository.findById(u.getOrganizationId())
                         .map(org -> "INTERNAL".equals(org.getType()) && "ACTIVE".equals(org.getStatus()))
                         .orElse(false))
@@ -348,7 +380,8 @@ public class OnboardingController {
                     session.userId(), session.email(), actorRoles, request,
                     "USER_INVITED", "FAILED", "USER_INVITATION", null, corrId,
                     "Forbidden invite attempt for email=" + attemptedEmail + ", role=" + attemptedRole);
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("message", "Only INTERNAL_ADMIN or SUPER_ADMIN can invite users."));
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(Map.of("message", "Only INTERNAL_ADMIN or SUPER_ADMIN can invite users."));
         }
         if (req == null || !StringUtils.hasText(req.email())) {
             auditLogService.record(
@@ -377,7 +410,9 @@ public class OnboardingController {
                     .body(Map.of("message", "Only SUPER_ADMIN can invite INTERNAL_ADMIN accounts."));
         }
 
-        boolean isInternalRole = "INTERNAL_ADMIN".equals(targetRole) || "INTERNAL_USER".equals(targetRole) || "APPROVER".equals(targetRole);
+        boolean isInternalRole = "INTERNAL_ADMIN".equals(targetRole)
+                || "INTERNAL_USER".equals(targetRole)
+                || "APPROVER".equals(targetRole);
         boolean isExternalRole = "CUSTOMER".equals(targetRole) || "VENDOR".equals(targetRole);
         if (!isInternalRole && !isExternalRole) {
             auditLogService.record(
@@ -610,7 +645,8 @@ public class OnboardingController {
                     .body(Map.of("message", "Authentication required."));
         }
         List<String> actorRoles = rolesForUser(session.userId());
-        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN") && !userRoleRepository.userHasRole(session.userId(), "SUPER_ADMIN")) {
+        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN")
+                && !userRoleRepository.userHasRole(session.userId(), "SUPER_ADMIN")) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .body(Map.of("message", "Only INTERNAL_ADMIN or SUPER_ADMIN can update external accounts."));
         }
@@ -626,26 +662,25 @@ public class OnboardingController {
         }
 
         String role = resolvePrimaryRole(target.getId());
-        if (!"CUSTOMER".equals(role) && !"VENDOR".equals(role)) {
+        if (!"CUSTOMER".equals(role)
+                && !"VENDOR".equals(role)
+                && !"APPROVER".equals(role)
+                && !"INTERNAL_USER".equals(role)
+                && !"INTERNAL_ADMIN".equals(role)) {
             auditLogService.record(
                     session.userId(), session.email(), actorRoles, request,
                     "EXTERNAL_ACCOUNT_LIFECYCLE_UPDATED", "FAILED", "USER", userId.toString(), corrId,
                     "Rejected non-external role: " + role);
             return ResponseEntity.badRequest()
-                    .body(Map.of("message", "Target user is not a CUSTOMER or VENDOR account."));
+                    .body(Map.of("message", "You can't disable super admin."));
         }
 
-        OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
-        if (req.accessExpiresAt() != null) {
-            target.setAccessExpiresAt(req.accessExpiresAt());
-        }
-        if (req.reviewDueAt() != null) {
-            target.setReviewDueAt(req.reviewDueAt());
-        }
+        boolean isSuperAdmin = actorRoles.contains("SUPER_ADMIN");
+        String nextStatus = null;
+        boolean nextIsDeactivating = false;
 
-        String previousStatus = target.getStatus();
-        if (StringUtils.hasText(req.status())) {
-            String nextStatus = req.status().trim().toUpperCase(Locale.ROOT);
+        if (req != null && StringUtils.hasText(req.status())) {
+            nextStatus = req.status().trim().toUpperCase(Locale.ROOT);
             if (!"ACTIVE".equals(nextStatus)
                     && !"DISABLED".equals(nextStatus)
                     && !"SUSPENDED".equals(nextStatus)) {
@@ -656,7 +691,46 @@ public class OnboardingController {
                 return ResponseEntity.badRequest()
                         .body(Map.of("message", "Invalid status: " + nextStatus));
             }
+            nextIsDeactivating = !"ACTIVE".equals(nextStatus);
+        }
 
+        if (nextIsDeactivating && session.userId().equals(userId)) {
+            auditLogService.record(
+                    session.userId(), session.email(), actorRoles, request,
+                    "EXTERNAL_ACCOUNT_LIFECYCLE_UPDATED", "FAILED", "USER", userId.toString(), corrId,
+                    "Blocked self-" + nextStatus.toLowerCase(Locale.ROOT));
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(Map.of("message", "You cannot disable or suspend your own account."));
+        }
+
+        if (nextIsDeactivating && isTargetAdminOrSuperAdmin(userId) && !isSuperAdmin) {
+            auditLogService.record(
+                    session.userId(), session.email(), actorRoles, request,
+                    "EXTERNAL_ACCOUNT_LIFECYCLE_UPDATED", "FAILED", "USER", userId.toString(), corrId,
+                    "Blocked non-SUPER_ADMIN attempt to deactivate admin account");
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(Map.of("message", "Only SUPER_ADMIN can disable an INTERNAL_ADMIN or SUPER_ADMIN account."));
+        }
+
+        if (!isSuperAdmin && !canInternalAdminManageTarget(session, target, role)) {
+            auditLogService.record(
+                    session.userId(), session.email(), actorRoles, request,
+                    "EXTERNAL_ACCOUNT_LIFECYCLE_UPDATED", "FAILED", "USER", userId.toString(), corrId,
+                    "Blocked cross-unit lifecycle update");
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(Map.of("message", "You can only manage accounts within your own unit."));
+        }
+
+        OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
+        if (req != null && req.accessExpiresAt() != null) {
+            target.setAccessExpiresAt(req.accessExpiresAt());
+        }
+        if (req != null && req.reviewDueAt() != null) {
+            target.setReviewDueAt(req.reviewDueAt());
+        }
+
+        String previousStatus = target.getStatus();
+        if (nextStatus != null) {
             if ("ACTIVE".equals(nextStatus)) {
                 boolean orgActive = organizationRepository.findById(target.getOrganizationId())
                         .map(org -> "ACTIVE".equals(org.getStatus()))
@@ -725,7 +799,8 @@ public class OnboardingController {
                     .body(Map.of("message", "Authentication required."));
         }
         List<String> actorRoles = rolesForUser(session.userId());
-        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN") && !userRoleRepository.userHasRole(session.userId(), "SUPER_ADMIN")) {
+        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN")
+                && !userRoleRepository.userHasRole(session.userId(), "SUPER_ADMIN")) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .body(Map.of("message", "Only INTERNAL_ADMIN or SUPER_ADMIN can update internal accounts."));
         }
@@ -750,7 +825,7 @@ public class OnboardingController {
                     .body(Map.of("message", "Target user is an external account; use /users/external/{userId}/lifecycle."));
         }
 
-        if (!StringUtils.hasText(req.status())) {
+        if (req == null || !StringUtils.hasText(req.status())) {
             return ResponseEntity.badRequest()
                     .body(Map.of("message", "Status is required."));
         }
@@ -767,13 +842,34 @@ public class OnboardingController {
                     .body(Map.of("message", "Invalid status: " + nextStatus));
         }
 
-        if (!"ACTIVE".equals(nextStatus) && session.userId().equals(userId)) {
+        boolean isSuperAdmin = actorRoles.contains("SUPER_ADMIN");
+        boolean nextIsDeactivating = !"ACTIVE".equals(nextStatus);
+
+        if (nextIsDeactivating && session.userId().equals(userId)) {
             auditLogService.record(
                     session.userId(), session.email(), actorRoles, request,
                     "INTERNAL_ACCOUNT_LIFECYCLE_UPDATED", "FAILED", "USER", userId.toString(), corrId,
                     "Blocked self-" + nextStatus.toLowerCase(Locale.ROOT));
-            return ResponseEntity.badRequest()
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .body(Map.of("message", "You cannot disable or suspend your own account."));
+        }
+
+        if (nextIsDeactivating && isTargetAdminOrSuperAdmin(userId) && !isSuperAdmin) {
+            auditLogService.record(
+                    session.userId(), session.email(), actorRoles, request,
+                    "INTERNAL_ACCOUNT_LIFECYCLE_UPDATED", "FAILED", "USER", userId.toString(), corrId,
+                    "Blocked non-SUPER_ADMIN attempt to deactivate admin account");
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(Map.of("message", "Only SUPER_ADMIN can disable an INTERNAL_ADMIN or SUPER_ADMIN account."));
+        }
+
+        if (!isSuperAdmin && !canInternalAdminManageTarget(session, target, role)) {
+            auditLogService.record(
+                    session.userId(), session.email(), actorRoles, request,
+                    "INTERNAL_ACCOUNT_LIFECYCLE_UPDATED", "FAILED", "USER", userId.toString(), corrId,
+                    "Blocked cross-unit lifecycle update");
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(Map.of("message", "You can only manage accounts within your own unit."));
         }
 
         String previousStatus = target.getStatus();
@@ -812,7 +908,8 @@ public class OnboardingController {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(Map.of("message", "Authentication required."));
         }
-        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN") && !userRoleRepository.userHasRole(session.userId(), "SUPER_ADMIN")) {
+        if (!userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN")
+                && !userRoleRepository.userHasRole(session.userId(), "SUPER_ADMIN")) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .body(Map.of("message", "Only INTERNAL_ADMIN or SUPER_ADMIN can view registered accounts."));
         }
@@ -823,10 +920,31 @@ public class OnboardingController {
         Map<UUID, String> orgNames = new LinkedHashMap<>();
         organizationRepository.findAll().forEach(org -> orgNames.put(org.getId(), org.getName()));
 
+        boolean isSuperAdmin = userRoleRepository.userHasRole(session.userId(), "SUPER_ADMIN");
+        boolean isInternalAdmin = userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN");
+
+        Set<UUID> unitSponsorIds = (!isSuperAdmin && isInternalAdmin && session.organizationId() != null)
+                ? allUsers.stream()
+                        .filter(u -> session.organizationId().equals(u.getOrganizationId()))
+                        .map(UserEntity::getId)
+                        .collect(Collectors.toSet())
+                : Set.of();
+
         List<Map<String, Object>> result = new ArrayList<>();
         for (UserEntity user : allUsers) {
             String role = resolvePrimaryRole(user.getId());
             boolean isExternal = "CUSTOMER".equals(role) || "VENDOR".equals(role);
+
+            if (!isSuperAdmin) {
+                boolean sameUnit = session.organizationId() != null
+                        && session.organizationId().equals(user.getOrganizationId());
+                boolean sponsoredByUnit = isExternal
+                        && user.getSponsorUserId() != null
+                        && unitSponsorIds.contains(user.getSponsorUserId());
+                if (!sameUnit && !sponsoredByUnit) {
+                    continue;
+                }
+            }
 
             if ("EXTERNAL".equals(normalizedScope) && !isExternal) continue;
             if ("INTERNAL".equals(normalizedScope) && isExternal) continue;

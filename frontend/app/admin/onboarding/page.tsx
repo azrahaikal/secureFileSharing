@@ -489,7 +489,7 @@ export default function AdminOnboardingPage() {
                       ) : (
                         internalOrgs.map((org) => (
                           <option key={org.id} value={org.id}>
-                            {org.name} ({org.status})
+                            {org.name}
                           </option>
                         ))
                       )}

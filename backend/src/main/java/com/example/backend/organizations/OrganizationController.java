@@ -82,11 +82,22 @@ public class OrganizationController {
         boolean isAdmin = userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN")
                 || userRoleRepository.userHasRole(session.userId(), "SUPER_ADMIN");
 
-        List<OrganizationEntity> orgs = isAdmin
-                ? organizationRepository.findAll()
-                : organizationRepository.findById(session.organizationId())
-                        .map(List::of)
-                        .orElse(List.of());
+        boolean isSuperAdmin = userRoleRepository.userHasRole(session.userId(), "SUPER_ADMIN");
+        boolean isInternalAdmin = userRoleRepository.userHasRole(session.userId(), "INTERNAL_ADMIN");
+
+        List<OrganizationEntity> orgs;
+        if (isSuperAdmin) {
+        orgs = organizationRepository.findAll();
+        } else if (isInternalAdmin && session.organizationId() != null) {
+        orgs = organizationRepository.findAllByIdOrOwnerOrganizationIdOrderByNameAsc(
+                session.organizationId(), session.organizationId());
+        } else if (session.organizationId() != null) {
+        orgs = organizationRepository.findById(session.organizationId())
+                .map(List::of)
+                .orElse(List.of());
+        } else {
+        orgs = List.of();
+        }
 
         List<OrganizationSummaryDto> body = orgs.stream()
                 .map(org -> new OrganizationSummaryDto(
@@ -136,7 +147,7 @@ public class OrganizationController {
                     "Forbidden organization registration attempt");
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .header(CORRELATION_HEADER, traceId)
-                    .body(Map.of("message", "Only INTERNAL_ADMIN can register organizations."));
+                    .body(Map.of("message", "Only SUPER_ADMIN or INTERNAL_ADMIN can register organizations."));
         }
 
         if (req == null || !StringUtils.hasText(req.name()) || !StringUtils.hasText(req.type())) {
@@ -203,6 +214,7 @@ public class OrganizationController {
         org.setStatus("ACTIVE");
         org.setCreatedAt(now);
         org.setUpdatedAt(now);
+        org.setOwnerOrganizationId(session.organizationId());
         OrganizationEntity savedOrg = organizationRepository.save(org);
 
         auditLogService.record(

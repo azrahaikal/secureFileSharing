@@ -60,12 +60,16 @@ export default function AdminSubNav() {
             href: "/admin/tenants",
             label: "Tenants",
           },
+          {
+            href: "/admin/approvals",
+            label: "Approvals",
+          },
         ]
       : []),
-    {
-      href: "/admin/approvals",
-      label: "Approvals",
-    },
+    // {
+    //   href: "/admin/approvals",
+    //   label: "Approvals",
+    // },
   ];
 
   return (

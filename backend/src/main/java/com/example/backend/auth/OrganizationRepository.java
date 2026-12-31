@@ -12,7 +12,9 @@ public interface OrganizationRepository extends JpaRepository<OrganizationEntity
 
     Optional<OrganizationEntity> findFirstByTypeAndStatusOrderByCreatedAtAsc(String type, String status);
 
-    List<OrganizationEntity> findAllByTypeOrderByNameAsc(String type);
+//    List<OrganizationEntity> findAllByTypeOrderByNameAsc(String type);
+    List<OrganizationEntity> findAllByIdOrOwnerOrganizationIdOrderByNameAsc(
+        UUID id, UUID ownerOrganizationId);
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query(value = """
